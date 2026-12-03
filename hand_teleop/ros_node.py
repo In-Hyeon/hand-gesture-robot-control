@@ -24,6 +24,8 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 - gripper: 항상 OPEN.
 
 미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). 창에서 Space = 활성화.
+    양손 방식 시험용(제스처가 붙기 전): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
+    5초 안에 그 손(명령 손, 파랑 원)을 올려 두 손이 0.5초 보이면 조작 손으로 활성화. x = 정지.
     손 점검·시연용. 화면 표시에 프레임당 1~2ms가 더 든다.
 
 필터: `filter` 파라미터로 none / ma / deadzone / oneeuro 중 선택 (기본 none = 원본 좌표).
@@ -87,6 +89,8 @@ class HandStateNode(Node):
                                  grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (활성화 요청 때 좌우 기록용)
         self.preview = p("preview", False).value
+        self.other_until = None  # 미리보기 o 키: 이 시각(perf_counter)까지 두 손을 기다린다
+        self.two_since = None    # 두 손이 연속으로 보이기 시작한 시각
         self.create_service(Trigger, "/hand/activate", self.on_activate)
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -102,6 +106,10 @@ class HandStateNode(Node):
         self.n = self.seen = self.read_fail = self.jumps = 0
         self.state = IDLE
         self.grace_ok = self.grace_fail = 0  # 유예 후 재개 / 유예 초과 해제 횟수
+        self.other_seen = self.other_events = 0  # 무장 중 다른 손(명령 손 후보)이 보인 프레임 수 / 나타난 횟수
+        self.prev_others = 0
+        self.idle_switches = 0  # 해제 상태에서 추적 손이 다른 손으로 넘어간 횟수 (로봇 영향 없음, 로그용)
+        self.overlap_frames, self.last_overlap = 0, -100  # 두 손이 겹쳐 조작 손을 구분 못 한 프레임 수 / 마지막 프레임 번호
         self.proc_ms_sum = 0.0
         self.win_t, self.win_n, self.win_proc = self.t0, 0, 0.0
         self.get_logger().info(
@@ -113,9 +121,19 @@ class HandStateNode(Node):
         if not self.auto_resume:
             self.get_logger().info("not armed: show your hand, then call /hand/activate")
 
+    def activate(self, hand) -> bool:
+        """이 손을 조작 손으로 정하고 무장한다. 손이 없으면 False. 다음 프레임부터 조작 모드가 나간다.
+        - 버튼(/hand/activate, 미리보기 Space): 지금 추적 중인 손(hand_last)
+        - 양손 방식 제스처(제스처 판별 파트): 명령 손이 샤카를 0.5초 유지하면 다른 손(self.tracker.others 중 하나).
+          step() 사이(발행 뒤)에 부른다. 정지 제스처는 self.guard.disarm("stop gesture")."""
+        if hand is None:
+            return False
+        self.tracker.follow(hand)
+        return self.guard.arm(hand)
+
     def on_activate(self, request, response):
         """/hand/activate (std_srvs/Trigger). 손이 보일 때만 무장. 다음 프레임부터 조작 모드가 나간다."""
-        response.success = self.guard.arm(self.hand_last)
+        response.success = self.activate(self.hand_last)
         response.message = "armed" if response.success else "no hand: show your hand first"
         self.get_logger().info(f"/hand/activate: {response.message}")
         return response
@@ -134,6 +152,21 @@ class HandStateNode(Node):
         hand = self.tracker.process(frame, int((t_proc - self.t0) * 1000), side=self.guard.side)
         self.hand_last = hand
         t = stamp.nanoseconds * 1e-9
+        if self.tracker.ambiguous:
+            if self.last_overlap != self.n - 1:  # 겹침이 시작된 프레임만 근거를 남긴다
+                self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): holding")
+            self.overlap_frames += 1
+            self.last_overlap = self.n
+        if self.tracker.switched:
+            self.idle_switches += 1
+            self.get_logger().info(f"idle: tracking moved to the other hand (#{self.idle_switches}, robot not affected)")
+        n_others = len(self.tracker.others)
+        if self.guard.armed and n_others:
+            self.other_seen += 1
+            if not self.prev_others:
+                self.other_events += 1
+                self.get_logger().info(f"other hand appeared while armed (#{self.other_events})")
+        self.prev_others = n_others
 
         msg = HandState()
         msg.header.stamp = stamp.to_msg()
@@ -170,7 +203,8 @@ class HandStateNode(Node):
             self.get_logger().info("resumed after short dropout (grace)")
         if was_armed and not self.guard.armed:
             self.grace_fail += self.state == HOLD
-            self.get_logger().info(f"disarmed ({self.guard.reason}): call /hand/activate to resume")
+            why = self.guard.reason + (", hands overlapped" if self.n - self.last_overlap <= 3 else "")
+            self.get_logger().info(f"disarmed ({why}): call /hand/activate to resume")
         self.state = state
         msg.x, msg.y = self.last_x, self.last_y
         self.pub.publish(msg)
@@ -187,28 +221,64 @@ class HandStateNode(Node):
         if now - self.win_t >= 5.0:
             self.get_logger().info(
                 f"{self.win_n / (now - self.win_t):.1f} FPS, process {self.win_proc / self.win_n:.1f} ms/frame, "
-                f"hand {'yes' if hand else 'no'}")
+                f"hand {'yes' if hand else 'no'}, hands in view {len(self.tracker.hands)}")
             self.win_t, self.win_n, self.win_proc = now, 0, 0.0
         return True
 
     def show(self, frame, hand, msg):
         """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). Space = 활성화."""
         h, w = frame.shape[:2]
-        if hand is not None:  # 원본 기준점(빨강), 필터 출력(초록). 정규화가 너비 기준이라 y도 w를 곱한다
-            cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 6, (0, 0, 255), -1)
-            cv2.circle(frame, (int(msg.x * w), int(msg.y * w)), 4, (0, 255, 0), -1)
+        armed = self.guard.armed
+        gray = (160, 160, 160)
+        # 정규화가 너비 기준이라 y도 w를 곱한다.
+        # 조작 중: 조작 손 원본(빨강)·필터 출력(초록), 다른 손(명령 손 후보) 파랑.
+        # 해제 중: 조작 손이 정해지지 않았으므로(활성화할 때 정해진다) 모든 손을 회색으로만 표시
+        for c in self.tracker.others:
+            cv2.circle(frame, (int(c.x * w), int(c.y * w)), 8, (255, 128, 0) if armed else gray, 2)
+        if hand is not None:
+            if armed:
+                cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 6, (0, 0, 255), -1)
+                cv2.circle(frame, (int(msg.x * w), int(msg.y * w)), 4, (0, 255, 0), -1)
+            else:
+                cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 8, gray, 2)
         frame = cv2.flip(frame, 1)
         mode = {v: k.upper() for k, v in MODES.items()}[msg.mode]
-        side = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(msg.handedness, "-")
         lock = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
         color = {"MOVE": (0, 200, 0), "HEIGHT": (0, 200, 0), "HOLD": (0, 200, 255)}.get(mode, (0, 0, 255))
-        cv2.putText(frame, f"{mode}  hand={side}  armed={self.guard.armed} lock={lock}", (10, 30),
+        status = f"{mode}  control={lock}" if armed else f"{mode}  not armed (control hand set on activation)"
+        cv2.putText(frame, status, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-        cv2.putText(frame, "Space: activate", (10, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        if self.other_until is not None:
+            # 명령 손 샤카 0.5초 대신: o를 누른 뒤 5초 안에 두 손이 0.5초 연속으로 보이면,
+            # 나중에 올린 손(파랑)을 명령 손으로 보고 먼저 있던 추적 중인 손을 조작 손으로 정한다
+            now = time.perf_counter()
+            two = hand is not None and len(self.tracker.others) == 1
+            self.two_since = (self.two_since or now) if two else None
+            if self.two_since is not None and now - self.two_since >= 0.5:
+                ok = self.activate(self.hand_last)
+                side = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(
+                    self.guard.side, "-")
+                self.get_logger().info(f"o: {f'armed (two-hand), control hand {side}' if ok else 'failed'}")
+                self.other_until = self.two_since = None
+            elif now > self.other_until:
+                self.get_logger().info("o: failed: two hands not seen for 0.5s within 5s")
+                self.other_until = self.two_since = None
+            else:
+                cv2.putText(frame, f"show both hands: {self.other_until - now:.1f}s", (10, 65),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 128, 0), 2)
+        cv2.putText(frame, "Space: activate  o: two-hand activate (5s)  x: stop", (10, h - 15),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         cv2.imshow("hand_state_node", frame)
-        if cv2.waitKey(1) & 0xFF == ord(" "):
-            ok = self.guard.arm(self.hand_last)
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord(" "):
+            ok = self.activate(self.hand_last)
             self.get_logger().info(f"Space: {'armed' if ok else 'no hand: show your hand first'}")
+        elif key == ord("o"):  # 양손 방식 시험용: 명령 손 샤카 대신. 3초 안에 명령 손을 올리면 추적 중인 손으로 활성화
+            self.other_until, self.two_since = time.perf_counter() + 5.0, None
+        elif key == ord("x"):  # 정지 제스처 대신
+            if self.guard.armed:
+                self.guard.disarm("stop (x key)")
+                self.get_logger().info("disarmed (stop, x key): call /hand/activate to resume")
 
     def summary(self) -> str:
         dt = time.perf_counter() - self.t0
@@ -216,7 +286,9 @@ class HandStateNode(Node):
         return (f"{self.n} frames in {dt:.1f}s = {self.n / dt:.1f} FPS avg, "
                 f"process {self.proc_ms_sum / n:.1f} ms/frame, hand seen {self.seen}/{self.n}, "
                 f"read failures {self.read_fail}, jumps {self.jumps}, "
-                f"grace resumed {self.grace_ok} / expired {self.grace_fail}")
+                f"grace resumed {self.grace_ok} / expired {self.grace_fail}, "
+                f"other hand while armed: {self.other_events} times / {self.other_seen} frames, "
+                f"hands overlapped {self.overlap_frames} frames, idle tracking switches {self.idle_switches}")
 
     def close(self):
         self.cap.release()

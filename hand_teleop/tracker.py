@@ -3,6 +3,7 @@
 ROS 없이 돌아가는 순수 Python. ROS 노드는 이 모듈을 감싸기만 한다.
 좌표 규칙은 hand_teleop_msgs/README.md 참고 (좌우 반전 안 한 영상, 두 축 모두 영상 너비로 정규화).
 """
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -80,11 +81,27 @@ class HandTracker:
         self.near = near                    # 위치 연속성 거리 (노드의 max_jump와 같은 값)
         self.recent_frames = recent_frames  # 이 프레임 수 이하로 놓쳤으면 연속성 유지 (노드의 grace_frames)
         self.missed = 0                     # 직전 손을 연속으로 못 찾은 프레임 수
+        self.hands: list[Hand] = []         # 이번 프레임에 잡힌 손 전체 (원본 좌우 라벨·랜드마크)
+        self.others: list[Hand] = []        # 그중 추적 중인 손(조작 손)이 아닌 손. 양손 방식의 명령 손 후보
+        self.ambiguous = False              # 이번 프레임에 두 손이 겹쳐 조작 손을 구분할 수 없었는지
+        self.ambiguous_info = ""            # 겹침 판정 근거 (로그용)
+        self.switched = False               # 해제 상태에서 추적 손이 다른 손(직전 명령 손 자리)으로 넘어갔는지 (로그용)
+        self.margin = 0.03                  # 조작 손 후보가 다른 위치보다 이만큼은 더 가까워야 구분된다 (약 19px)
+        self._other_prev: tuple[float, float] | None = None  # 직전에 구분된 프레임의 다른 손(명령 손) 위치
         self._last_ms = -1
 
     def reset(self):
-        """추적 대상을 잊는다(예: 새로 활성화할 때)."""
+        """추적 대상을 잊는다."""
         self.prev = None
+
+    def follow(self, hand: Hand):
+        """다음 프레임부터 이 손을 추적한다(위치 연속성 기준점). 양손 방식에서 명령 손이 샤카를 하면
+        다른 손(self.others나 self.hands 중 하나)을 넘겨 조작 손으로 정한다. ResumeGuard.arm()과 같이 부른다."""
+        self.prev = hand
+        self.missed = 0
+        rest = [c for c in self.hands if (c.x, c.y) != (hand.x, hand.y)]  # 이번 프레임의 다른 손 = 명령 손 위치
+        o = min(rest, key=lambda c: (c.x - hand.x) ** 2 + (c.y - hand.y) ** 2, default=None)
+        self._other_prev = (o.x, o.y) if o is not None else None
 
     def process(self, bgr: np.ndarray, t_ms: int, side: int | None = None) -> Hand | None:
         """BGR 프레임 1장 → 추적 중인 손. 없으면 None (prev는 유지해서 다시 나타나면 같은 손을 고른다).
@@ -104,7 +121,38 @@ class HandTracker:
             label = RIGHT if cats[0].category_name == "Right" else LEFT  # side(고정 좌우 인자)와 다른 이름
             hands.append(Hand(x, y, label, float(cats[0].score), lm))
 
-        hand = select_hand(hands, self.prev, side, recent=self.missed <= self.recent_frames, near=self.near)
+        recent = self.missed <= self.recent_frames
+        # 겹침 판정 (무장 중에만): 위치 연속성만으로는 두 손이 겹치거나 교차할 때 다른 손으로 넘어간다(12/3 손 점검).
+        # 조작 손 후보(직전 조작 손 위치에 가장 가까운 손)가 ① 다른 후보보다 margin 이상 더 가깝고
+        # ② 직전 명령 손 위치보다도 조작 손 위치에 margin 이상 더 가까워야 구분된 것으로 본다.
+        # 아니면(겹침·교차·한 손이 가려짐) 이번 프레임은 손 소실 → 유예(2프레임) 안에 풀리면 재개, 넘으면 해제.
+        # 두 손이 가까워도 각자 제자리면 구분되므로 정지하지 않는다(한 뼘 거리, 명령 손 내리기).
+        self.ambiguous, self.ambiguous_info = False, ""
+        if side is not None and self.prev is not None and recent and hands:
+            def d(c, p):
+                return math.hypot(c.x - p[0], c.y - p[1])
+            ctrl = (self.prev.x, self.prev.y)
+            cands = sorted(hands, key=lambda c: d(c, ctrl))
+            best = d(cands[0], ctrl)
+            if best <= self.near:
+                if len(cands) > 1 and d(cands[1], ctrl) - best < self.margin:
+                    self.ambiguous_info = f"two hands near control: {best:.3f} vs {d(cands[1], ctrl):.3f}"
+                elif self._other_prev is not None and d(cands[0], self._other_prev) - best < self.margin:
+                    self.ambiguous_info = (f"hand between control/other: {best:.3f} vs "
+                                           f"{d(cands[0], self._other_prev):.3f}, {len(hands)} hands")
+                self.ambiguous = bool(self.ambiguous_info)
+        hand = None if self.ambiguous else select_hand(hands, self.prev, side, recent=recent, near=self.near)
+        self.switched = (side is None and hand is not None and self.prev is not None and recent
+                         and self._other_prev is not None
+                         and math.hypot(hand.x - self._other_prev[0], hand.y - self._other_prev[1])
+                         < math.hypot(hand.x - self.prev.x, hand.y - self.prev.y))
+        self.hands = hands
+        self.others = [c for c in hands if hand is None or (c.x, c.y) != (hand.x, hand.y)]
+        if not self.ambiguous:  # 구분된 프레임에서만 명령 손 위치를 갱신한다
+            ref = hand if hand is not None else self.prev
+            near_other = min(self.others, key=lambda c: (c.x - ref.x) ** 2 + (c.y - ref.y) ** 2, default=None) \
+                if ref is not None else None
+            self._other_prev = (near_other.x, near_other.y) if near_other is not None else None
         if hand is not None:
             self.prev = hand
             self.missed = 0
@@ -157,4 +205,39 @@ if __name__ == "__main__":
     assert tr.process(img, 33, side=RIGHT) is None                 # 고정=오른손, 먼 왼손만 보임 → 손 소실
     res = fake([("Right", 0.31), ("Left", 0.8)])
     assert tr.process(img, 66, side=RIGHT).x < 0.5
+    assert len(tr.hands) == 2 and [round(c.x, 2) for c in tr.others] == [0.8]  # 명령 손 후보 = 조작 손이 아닌 손
+    # 양손 방식: 명령 손(0.31)이 샤카 → 다른 손(0.8)을 조작 손으로 고정. 라벨과 상관없이 위치로 따라간다
+    tr.follow(tr.others[0])
+    res = fake([("Left", 0.32), ("Left", 0.81)])                   # 두 손이 같은 라벨을 받아도
+    h = tr.process(img, 99, side=LEFT)
+    assert abs(h.x - 0.81) < 1e-6 and [round(c.x, 2) for c in tr.others] == [0.32]
+    # 겹침: 무장 중 직전 위치 근처에 손 2개 → 구분 불가, 손 소실로 본다
+    res = fake([("Left", 0.78), ("Right", 0.86)])
+    assert tr.process(img, 132, side=LEFT) is None and tr.ambiguous
+    res = fake([("Left", 0.80), ("Right", 0.40)])                   # 떨어지면 다시 조작 손
+    assert abs(tr.process(img, 165, side=LEFT).x - 0.80) < 1e-6 and not tr.ambiguous
+    # 가림: 다른 손이 가까이(0.12) 있다가 두 위치 사이에 손 하나만 남으면, 어느 손인지 모르므로 손 소실
+    res = fake([("Left", 0.80), ("Right", 0.92)])
+    assert abs(tr.process(img, 198, side=LEFT).x - 0.80) < 1e-6
+    res = fake([("Left", 0.85)])
+    assert tr.process(img, 231, side=LEFT) is None and tr.ambiguous
+    res = fake([("Left", 0.86)])                                     # 겹친 동안은 계속 손 소실
+    assert tr.process(img, 264, side=LEFT) is None and tr.ambiguous
+    res = fake([("Left", 0.80), ("Right", 0.40)])
+    assert tr.process(img, 297, side=LEFT) is not None
+    # 한 뼘 거리(0.2)에서 명령 손을 내려도, 남은 손이 조작 손 자리에 있으면 정지하지 않는다
+    res = fake([("Left", 0.80), ("Right", 0.60)])
+    assert tr.process(img, 300, side=LEFT) is not None
+    res = fake([("Left", 0.80)])
+    assert tr.process(img, 303, side=LEFT) is not None and not tr.ambiguous
+    # 가까워도(0.07) 각자 제자리면 구분된다
+    res = fake([("Left", 0.80), ("Right", 0.73)])
+    assert abs(tr.process(img, 306, side=LEFT).x - 0.80) < 1e-6 and not tr.ambiguous
+    # 해제 상태(side=None)에서는 겹침 판정을 하지 않는다. 교차 뒤 다른 손을 따라가면 switched로 알린다
+    res = fake([("Left", 0.78), ("Right", 0.86)])
+    assert tr.process(img, 330) is not None and not tr.ambiguous
+    res = fake([("Left", 0.60), ("Right", 0.90)])
+    tr.process(img, 333)
+    res = fake([("Left", 0.84)])                                     # 0.60 자리 손이 사라지고 0.90 쪽 손만 남아 가까이 옴
+    assert tr.process(img, 336) is not None and tr.switched
     print("tracker self-check OK")
