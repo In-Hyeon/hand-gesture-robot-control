@@ -92,6 +92,10 @@ class HandTracker:
         self.margin = 0.03                  # 조작 손 후보가 다른 위치보다 이만큼은 더 가까워야 구분된다 (약 19px)
         self._other_prev: tuple[float, float] | None = None  # 직전에 구분된 프레임의 다른 손(명령 손) 위치
         self._last_ms = -1
+        self.relabel_why = ""
+        self._other_missed = 0   # 다른 손이 안 보인 연속 프레임 수
+        self.other_keep = 15     # 다른 손 위치를 기억하는 프레임 수 (30fps에서 0.5초)
+        self.relabel_sep = 2 * near  # 겹침 뒤 확인할 때 두 손이 떨어져 있어야 하는 거리 (교차 도중 재개 방지)
 
     def reset(self):
         """추적 대상을 잊는다."""
@@ -105,6 +109,32 @@ class HandTracker:
         rest = [c for c in self.hands if (c.x, c.y) != (hand.x, hand.y)]  # 이번 프레임의 다른 손 = 명령 손 위치
         o = min(rest, key=lambda c: (c.x - hand.x) ** 2 + (c.y - hand.y) ** 2, default=None)
         self._other_prev = (o.x, o.y) if o is not None else None
+
+    @property
+    def other_pos(self) -> tuple[float, float] | None:
+        """직전에 구분된 프레임의 다른 손(명령 손) 위치. 겹침 대기(ResumeGuard.overlap)에 넘긴다."""
+        return self._other_prev
+
+    def relabel(self, side: int | None) -> Hand | None:
+        """겹침 뒤 조작 손을 좌우 라벨로 다시 찾는다(ResumeGuard 겹침 대기용). 이번 프레임에 라벨이 side인 손이
+        딱 하나이고 다른 손과 relabel_sep(0.2) 이상 떨어져 있으면 그 손, 아니면 None.
+        0.1이면 교차 도중(두 손이 서로 지나가는 중)에도 통과해, 다음 겹침의 기준 위치가 너무 가까워졌다(12/3 손 시험).
+        위치는 겹친 뒤 어느 손인지 알려 주지 못하지만, 두 손이 떨어져 있을 때 MediaPipe 좌우 라벨은 거의 맞다
+        (12/3 두 손 녹화 1622프레임: 둘 다 뒤바뀐 프레임 0, 같은 라벨 2.3%)."""
+        self.relabel_why = ""  # 확인 못 한 이유 (로그용)
+        if side is None:
+            self.relabel_why = "no side"
+            return None
+        same = [c for c in self.hands if c.handedness == side]
+        if len(same) != 1:
+            self.relabel_why = ("no hand" if not self.hands else "no control label" if not same
+                                else "same label")
+            return None
+        c = same[0]
+        if any(o is not c and math.hypot(o.x - c.x, o.y - c.y) < self.relabel_sep for o in self.hands):
+            self.relabel_why = "too close"
+            return None
+        return c
 
     def process(self, bgr: np.ndarray, t_ms: int, side: int | None = None, armed: bool | None = None) -> Hand | None:
         """BGR 프레임 1장 → 추적 중인 손. 없으면 None (prev는 유지해서 다시 나타나면 같은 손을 고른다).
@@ -160,7 +190,14 @@ class HandTracker:
             ref = hand if hand is not None else self.prev
             near_other = min(self.others, key=lambda c: (c.x - ref.x) ** 2 + (c.y - ref.y) ** 2, default=None) \
                 if ref is not None else None
-            self._other_prev = (near_other.x, near_other.y) if near_other is not None else None
+            if near_other is not None:
+                self._other_prev, self._other_missed = (near_other.x, near_other.y), 0
+            else:
+                # 명령 손이 한두 프레임 안 잡혀도 위치를 잠깐(0.5초) 기억한다. 바로 지우면 겹침 대기가
+                # 명령 손 위치 없이 시작돼 조작 손 쪽을 가르지 못한다(12/3 손 시험)
+                self._other_missed += 1
+                if self._other_missed > self.other_keep:
+                    self._other_prev = None
         if hand is not None:
             self.prev = hand
             self.missed = 0
@@ -255,4 +292,14 @@ if __name__ == "__main__":
     tr.process(img, 333)
     res = fake([("Left", 0.84)])                                     # 0.60 자리 손이 사라지고 0.90 쪽 손만 남아 가까이 옴
     assert tr.process(img, 336) is not None and tr.switched
+    # relabel: 라벨이 side인 손이 하나이고 다른 손과 떨어져 있을 때만
+    res = fake([("Right", 0.30), ("Left", 0.70)])
+    tr.process(img, 400)
+    assert abs(tr.relabel(RIGHT).x - 0.30) < 1e-6 and abs(tr.relabel(LEFT).x - 0.70) < 1e-6 and tr.relabel(None) is None
+    res = fake([("Right", 0.30), ("Right", 0.70)])                   # 같은 라벨 → 확인 불가
+    tr.process(img, 433)
+    assert tr.relabel(RIGHT) is None
+    res = fake([("Right", 0.47), ("Left", 0.59)])                    # 교차 도중(0.12) → 확인 불가
+    tr.process(img, 466)
+    assert tr.relabel(RIGHT) is None
     print("tracker self-check OK")

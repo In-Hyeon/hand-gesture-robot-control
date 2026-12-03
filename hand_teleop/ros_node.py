@@ -18,7 +18,9 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
   해제하지 않고 hand_detected=false + mode=HOLD로 기다린다. 조작 손이 놓친 위치에서 max_jump 이내로
   다시 잡히면 그대로 재개한다. 끄려면 -p grace_frames:=0.
 - 조작 손 고정 (양손 방식): activate(hand)로 정한 손만 위치 연속성으로 추적한다. 두 손이 겹치거나 교차해
-  구분할 수 없으면 손 소실로 처리한다(tracker.py). 활성화 직후 한 프레임은 HOLD(제어부 기준점 재설정).
+  구분할 수 없으면 HOLD로 `overlap_s`(1.5초)까지 기다리고, 조작 손 좌우 라벨의 손이 조작 손 쪽(겹치기 전 명령 손
+  자리보다 조작 손 자리에 가까움)에서 `overlap_frames`(5) 프레임 연속 확인되면 재개, 아니면 IDLE.
+  -p overlap_frames:=0이면 겹치는 즉시 IDLE. 활성화 직후 한 프레임은 HOLD(제어부 기준점 재설정).
 - min_confidence: MediaPipe의 손 검출·존재·추적 임계값. 이보다 낮은 손은 MediaPipe가 버려서
   hand_detected=false(→ IDLE)가 된다. 메시지의 confidence(좌우 판별 점수)는 항상 0.5 이상이라
   그 값과 비교하는 방식으로는 일시정지가 걸리지 않는다.
@@ -88,10 +90,15 @@ class HandStateNode(Node):
 
         self.auto_resume = p("auto_resume", False).value
         self.guard = ResumeGuard(auto_resume=self.auto_resume, grace_frames=p("grace_frames", 2).value,
-                                 grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump)
+                                 grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump,
+                                 overlap_frames=p("overlap_frames", 5).value, overlap_s=p("overlap_s", 1.5).value)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
         self.hold_once = False  # 활성화 직후 한 프레임 HOLD (제어부 기준점 재설정)
         self.one_since = None   # auto_resume: 화면에 손이 하나만 보이기 시작한 시각
+        self.overlap_ok = 0     # 겹침 뒤 라벨 확인으로 재개한 횟수
+        self.ov_why: dict[str, int] = {}  # 겹침 대기 중 프레임별 확인 결과 집계 (해제 로그용)
+        self.ov_range: dict[str, tuple[float, float]] = {}  # 겹침 대기 중 라벨별 x 범위
+        self.just_confirmed = False  # 겹침 확인 직후 HOLD → OPERATE를 유예 재개로 세지 않으려고
         self.preview = p("preview", False).value
         self.other_until = None  # 미리보기 o 키: 이 시각(perf_counter)까지 두 손을 기다린다
         self.two_since = None    # 두 손이 연속으로 보이기 시작한 시각
@@ -163,6 +170,8 @@ class HandStateNode(Node):
         t_proc = time.perf_counter()
         hand = self.tracker.process(frame, int((t_proc - self.t0) * 1000), side=self.guard.side,
                                     armed=self.guard.armed)
+        if self.guard.overlapping:
+            hand = None  # 겹침 대기 중: 어느 손인지 확인 전이므로 손 소실로 낸다(hand_detected=false + HOLD)
         self.hand_last = hand
         t = stamp.nanoseconds * 1e-9
         if self.tracker.ambiguous:  # 로그는 실제로 조작을 멈춘 때만 남긴다(아래 release)
@@ -214,16 +223,49 @@ class HandStateNode(Node):
         wait_one = (self.guard.auto_resume and self.guard.armed and self.guard.last is None
                     and (self.one_since is None or t - self.one_since < 0.5))
         prev_last = self.guard.last
-        # 두 손 겹침: 유예 없이 바로 해제한다. 유예(2프레임) 사이에 두 손이 서로를 지나가면
-        # 조작 손 자리에 명령 손이 와 있어 그 손으로 재개된다(12/3 교차 시뮬레이션에서 재현).
-        if self.tracker.ambiguous and self.guard.last is not None:
-            self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): stop")
-            self.guard.release("hands overlapped")
-        state = self.guard.update(t, None if wait_one else hand, jumped)  # 재개 보호 상태 (유예 집계는 이 값으로)
+        # 두 손 겹침: 위치 유예(2프레임)로는 재개하지 않는다. 그 사이 두 손이 서로를 지나가면 조작 손 자리에 온
+        # 명령 손으로 재개된다(12/3 교차 시뮬레이션). 대신 HOLD로 overlap_s(1.5초)까지 기다리며 좌우 라벨로 다시 확인한다.
+        # 다른 손이 보이는데 조작 손을 놓친 경우도 같다(교차 중 MediaPipe가 조작 손을 통째로 놓침, 12/3 손 시험).
+        # 손이 하나도 없는 일반 손 소실은 기존 짧은 끊김 유예.
+        lost_with_other = (hand is None and not self.tracker.ambiguous and self.tracker.hands
+                           and self.guard.armed and self.guard.last is not None)
+        if ((self.tracker.ambiguous or lost_with_other) and self.guard.last is not None
+                and not self.guard.overlapping):
+            self.ov_why, self.ov_range = {}, {}
+            if lost_with_other:
+                self.tracker.ambiguous_info = (f"control hand lost, {len(self.tracker.hands)} other hand(s) in view")
+            self.guard.overlap(t, other=self.tracker.other_pos)
+            wait = (f"waiting for control hand label up to {self.guard.overlap_s}s" if self.guard.overlapping
+                    else "stop")
+            self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): {wait}")
+        relabel = None
+        if self.guard.overlapping:
+            relabel = self.tracker.relabel(self.guard.side)
+            why = self.tracker.relabel_why or ("ok" if self.guard.on_control_side(relabel) else "wrong side")
+            self.ov_why[why] = self.ov_why.get(why, 0) + 1
+            for h in self.tracker.hands:  # 라벨별 x 범위 (해제 로그용: 라벨이 뒤바뀐 건지, 교차한 채 있던 건지)
+                k = {1: "L", 2: "R"}.get(h.handedness, "?")
+                lo, hi = self.ov_range.get(k, (h.x, h.x))
+                self.ov_range[k] = (min(lo, h.x), max(hi, h.x))
+        state = self.guard.update(t, None if wait_one else hand, jumped, relabel=relabel)  # 유예 집계는 이 값으로
+        if self.guard.confirmed is not None:  # 겹침 뒤 조작 손 확인 → 다음 프레임부터 이 손을 추적(HOLD → MOVE)
+            c = self.guard.confirmed
+            self.tracker.follow(c)
+            self.raw_prev = (c.x, c.y)
+            self.filter.reset()
+            self.overlap_ok += 1
+            self.just_confirmed = True
+            lab = {1: "L", 2: "R"}
+            hands = ", ".join(f"{lab.get(h.handedness, '?')}@{h.x:.2f}" for h in self.tracker.hands)
+            self.get_logger().info(
+                f"resumed after overlap (#{self.overlap_ok}): control {lab.get(c.handedness)}@{c.x:.2f} confirmed "
+                f"{self.guard.overlap_frames} frames, before overlap control@{self.guard.ov_ref[0]:.2f} "
+                f"other@{self.guard.ov_other[0]:.2f}, hands now [{hands}]" if self.guard.ov_other else
+                f"resumed after overlap (#{self.overlap_ok}): control {lab.get(c.handedness)}@{c.x:.2f}, hands now [{hands}]")
         out = HOLD if state == OPERATE and self.hold_once else state  # 활성화 직후 한 프레임 HOLD (activate() 참고)
         self.hold_once = False
         msg.mode = {OPERATE: self.mode_tracking, HOLD: HandState.MODE_HOLD}.get(out, HandState.MODE_IDLE)
-        if self.state == HOLD and state == OPERATE:
+        if self.state == HOLD and state == OPERATE and not self.just_confirmed:
             self.grace_ok += 1
             self.get_logger().info("resumed after short dropout (grace)")
         if self.guard.auto_resume and self.guard.armed:
@@ -234,8 +276,18 @@ class HandStateNode(Node):
         if was_armed and not self.guard.armed:
             self.grace_fail += self.state == HOLD
             why = self.guard.reason
+            if "not confirmed" in why:
+                g = self.guard
+                ref = (f"before overlap control@{g.ov_ref[0]:.2f} other@{g.ov_other[0]:.2f}" if g.ov_other
+                       else f"before overlap control@{g.ov_ref[0]:.2f} other@?") if g.ov_ref else ""
+                rng = ", ".join(f"{k} x {lo:.2f}~{hi:.2f}" for k, (lo, hi) in sorted(self.ov_range.items()))
+                lab = {1: "L", 2: "R"}
+                now = ", ".join(f"{lab.get(h.handedness, '?')}@{h.x:.2f}" for h in self.tracker.hands)
+                why += f"; frames: {self.ov_why}; {ref}; labels seen: {rng}; hands now [{now}]"
             self.get_logger().info(f"disarmed ({why}): call /hand/activate to resume")
         self.state = state
+        if state != HOLD:
+            self.just_confirmed = False
         msg.x, msg.y = self.last_x, self.last_y
         self.pub.publish(msg)
         if self.preview:
@@ -276,7 +328,9 @@ class HandStateNode(Node):
         lock = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
         color = {"MOVE": (0, 200, 0), "HEIGHT": (0, 200, 0), "HOLD": (0, 200, 255)}.get(mode, (0, 0, 255))
         status = f"{mode}  control={lock}" if armed else f"{mode}  not armed (control hand set on activation)"
-        if self.n - self.last_overlap <= 3:
+        if self.guard.overlapping:
+            status += "  overlap: confirming control hand"
+        elif self.n - self.last_overlap <= 3:
             status += "  hands overlapped"
         cv2.putText(frame, status, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
@@ -324,7 +378,8 @@ class HandStateNode(Node):
                 f"read failures {self.read_fail}, jumps {self.jumps}, "
                 f"grace resumed {self.grace_ok} / expired {self.grace_fail}, "
                 f"other hand while armed: {self.other_events} times / {self.other_seen} frames, "
-                f"hands overlapped {self.overlap_frames} frames, idle tracking switches {self.idle_switches}")
+                f"hands overlapped {self.overlap_frames} frames (resumed by label {self.overlap_ok}), "
+                f"idle tracking switches {self.idle_switches}")
 
     def close(self):
         self.cap.release()
