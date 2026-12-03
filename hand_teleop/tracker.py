@@ -33,7 +33,7 @@ def base_point(lm: np.ndarray, w: int, h: int) -> tuple[float, float]:
 
 
 def select_hand(hands: list[Hand], prev: Hand | None, side: int | None = None,
-                recent: bool = True, near: float = 0.1) -> Hand | None:
+                recent: bool = True, near: float = 0.1, armed: bool | None = None) -> Hand | None:
     """추적할 손 하나를 고른다.
     1. 위치 연속성: 직전에 추적하던 손(recent=방금 전까지 보였음)의 위치에서 near 이내에 손이 있으면
        좌우 라벨과 상관없이 가장 가까운 손. 좌우는 직전 손 값을 이어받는다.
@@ -41,14 +41,17 @@ def select_hand(hands: list[Hand], prev: Hand | None, side: int | None = None,
        무장 중(side 있음)에 근처에 손이 없으면 None = 손 소실(→ 유예). 먼 손은 라벨이 같아도 받지 않는다.
        새 손이 들어오는 순간 MediaPipe가 추적 중인 손을 한 프레임 놓치고 새 손에 같은 라벨을 붙이는 일이 있다(12/3 손 점검).
     2. 오래 놓친 뒤(recent=False)에는 side가 있을 때 그 좌우의 손만 남긴다. 없으면 None = 손 소실.
-    3. 직전 손과 좌우가 같은 손 중 가장 가까운 손, 그것도 없으면 판별 점수가 가장 높은 손."""
+    3. 직전 손과 좌우가 같은 손 중 가장 가까운 손, 그것도 없으면 판별 점수가 가장 높은 손.
+    armed: 조작 중인지. 생략하면 side가 있을 때 조작 중으로 본다(auto_resume은 side 없이 조작하므로 따로 넘긴다)."""
+    if armed is None:
+        armed = side is not None
     if not hands:
         return None
     if prev is not None and recent:
         nearest = min(hands, key=lambda c: (c.x - prev.x) ** 2 + (c.y - prev.y) ** 2)
         if (nearest.x - prev.x) ** 2 + (nearest.y - prev.y) ** 2 <= near ** 2:
             return replace(nearest, handedness=prev.handedness)
-        if side is not None:
+        if armed:
             return None
     if side is not None:
         hands = [c for c in hands if c.handedness == side]
@@ -103,9 +106,12 @@ class HandTracker:
         o = min(rest, key=lambda c: (c.x - hand.x) ** 2 + (c.y - hand.y) ** 2, default=None)
         self._other_prev = (o.x, o.y) if o is not None else None
 
-    def process(self, bgr: np.ndarray, t_ms: int, side: int | None = None) -> Hand | None:
+    def process(self, bgr: np.ndarray, t_ms: int, side: int | None = None, armed: bool | None = None) -> Hand | None:
         """BGR 프레임 1장 → 추적 중인 손. 없으면 None (prev는 유지해서 다시 나타나면 같은 손을 고른다).
-        side를 주면 그 좌우의 손만 추적한다(무장 중 활성화한 손 고정, 반대 손만 보이면 None)."""
+        side: 활성화한 손의 좌우(오래 놓친 뒤 다시 찾을 때만 쓴다). armed: 조작 중인지(겹침 정지·먼 손 무시를 켠다).
+        armed를 생략하면 side가 있을 때 조작 중으로 본다."""
+        if armed is None:
+            armed = side is not None
         t_ms = max(t_ms, self._last_ms + 1)  # VIDEO 모드는 타임스탬프가 단조 증가해야 한다
         self._last_ms = t_ms
         h, w = bgr.shape[:2]
@@ -125,10 +131,11 @@ class HandTracker:
         # 겹침 판정 (무장 중에만): 위치 연속성만으로는 두 손이 겹치거나 교차할 때 다른 손으로 넘어간다(12/3 손 점검).
         # 조작 손 후보(직전 조작 손 위치에 가장 가까운 손)가 ① 다른 후보보다 margin 이상 더 가깝고
         # ② 직전 명령 손 위치보다도 조작 손 위치에 margin 이상 더 가까워야 구분된 것으로 본다.
-        # 아니면(겹침·교차·한 손이 가려짐) 이번 프레임은 손 소실 → 유예(2프레임) 안에 풀리면 재개, 넘으면 해제.
+        # 아니면(겹침·교차·한 손이 가려짐) 이번 프레임은 손 소실이고 self.ambiguous=True. 노드는 유예 없이 바로 해제한다
+        # (유예 중에 두 손이 서로를 지나가면 명령 손으로 재개되므로).
         # 두 손이 가까워도 각자 제자리면 구분되므로 정지하지 않는다(한 뼘 거리, 명령 손 내리기).
         self.ambiguous, self.ambiguous_info = False, ""
-        if side is not None and self.prev is not None and recent and hands:
+        if armed and self.prev is not None and recent and hands:
             def d(c, p):
                 return math.hypot(c.x - p[0], c.y - p[1])
             ctrl = (self.prev.x, self.prev.y)
@@ -141,8 +148,9 @@ class HandTracker:
                     self.ambiguous_info = (f"hand between control/other: {best:.3f} vs "
                                            f"{d(cands[0], self._other_prev):.3f}, {len(hands)} hands")
                 self.ambiguous = bool(self.ambiguous_info)
-        hand = None if self.ambiguous else select_hand(hands, self.prev, side, recent=recent, near=self.near)
-        self.switched = (side is None and hand is not None and self.prev is not None and recent
+        hand = None if self.ambiguous else select_hand(hands, self.prev, side, recent=recent, near=self.near,
+                                                       armed=armed)
+        self.switched = (not armed and hand is not None and self.prev is not None and recent
                          and self._other_prev is not None
                          and math.hypot(hand.x - self._other_prev[0], hand.y - self._other_prev[1])
                          < math.hypot(hand.x - self.prev.x, hand.y - self.prev.y))
@@ -233,6 +241,13 @@ if __name__ == "__main__":
     # 가까워도(0.07) 각자 제자리면 구분된다
     res = fake([("Left", 0.80), ("Right", 0.73)])
     assert abs(tr.process(img, 306, side=LEFT).x - 0.80) < 1e-6 and not tr.ambiguous
+    # auto_resume(좌우 고정 없이 조작)이어도 armed=True면 겹침 정지가 켜진다
+    res = fake([("Left", 0.80), ("Right", 0.40)])
+    tr.process(img, 320, armed=True)
+    res = fake([("Left", 0.79), ("Right", 0.83)])
+    assert tr.process(img, 323, armed=True) is None and tr.ambiguous
+    res = fake([("Left", 0.80), ("Right", 0.40)])
+    tr.process(img, 326, armed=True)
     # 해제 상태(side=None)에서는 겹침 판정을 하지 않는다. 교차 뒤 다른 손을 따라가면 switched로 알린다
     res = fake([("Left", 0.78), ("Right", 0.86)])
     assert tr.process(img, 330) is not None and not tr.ambiguous
