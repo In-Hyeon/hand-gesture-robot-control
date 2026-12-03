@@ -13,11 +13,12 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
   손이 다시 보여도 IDLE이고, 손이 보이는 상태에서 활성화해야 다시 조작 모드가 나간다(안전 규칙 "재개는 클러치 또는 버튼으로만").
   활성화 제스처가 붙기 전까지는 서비스로 활성화한다:
     ros2 service call /hand/activate std_srvs/srv/Trigger
-- 짧은 끊김 유예: 무장 중 손을 `grace_frames`(기본 2) 프레임 이하·`grace_s`(기본 0.1)초 이하로 놓치면
-  해제하지 않고 hand_detected=false + mode=HOLD로 기다린다. 활성화한 손(좌우 같음)이 놓친 위치에서 max_jump 이내로
-  다시 잡히면 그대로 재개한다. 끄려면 -p grace_frames:=0.
-- 활성화한 손 고정: 무장 중에는 활성화할 때의 좌우 손만 추적한다. 반대 손만 보이면 손 소실로 본다.
   시뮬레이션 연동 시험에서 매번 부르기 번거로우면 -p auto_resume:=true (손이 다시 보이면 바로 재개, 실물에서는 쓰지 않는다).
+- 짧은 끊김 유예: 무장 중 손을 `grace_frames`(기본 2) 프레임 이하·`grace_s`(기본 0.1)초 이하로 놓치면
+  해제하지 않고 hand_detected=false + mode=HOLD로 기다린다. 조작 손이 놓친 위치에서 max_jump 이내로
+  다시 잡히면 그대로 재개한다. 끄려면 -p grace_frames:=0.
+- 조작 손 고정 (양손 방식): activate(hand)로 정한 손만 위치 연속성으로 추적한다. 두 손이 겹치거나 교차해
+  구분할 수 없으면 손 소실로 처리한다(tracker.py). 활성화 직후 한 프레임은 HOLD(제어부 기준점 재설정).
 - min_confidence: MediaPipe의 손 검출·존재·추적 임계값. 이보다 낮은 손은 MediaPipe가 버려서
   hand_detected=false(→ IDLE)가 된다. 메시지의 confidence(좌우 판별 점수)는 항상 0.5 이상이라
   그 값과 비교하는 방식으로는 일시정지가 걸리지 않는다.
@@ -25,7 +26,8 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 
 미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). 창에서 Space = 활성화.
     양손 방식 시험용(제스처가 붙기 전): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
-    5초 안에 그 손(명령 손, 파랑 원)을 올려 두 손이 0.5초 보이면 조작 손으로 활성화. x = 정지.
+    5초 안에 그 손(명령 손, 파랑 원)을 올려 두 손이 0.5초 보이면 조작 손으로 활성화.
+    p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로). x = 정지.
     손 점검·시연용. 화면 표시에 프레임당 1~2ms가 더 든다.
 
 필터: `filter` 파라미터로 none / ma / deadzone / oneeuro 중 선택 (기본 none = 원본 좌표).
@@ -87,10 +89,13 @@ class HandStateNode(Node):
         self.auto_resume = p("auto_resume", False).value
         self.guard = ResumeGuard(auto_resume=self.auto_resume, grace_frames=p("grace_frames", 2).value,
                                  grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump)
-        self.hand_last = None  # 이번 프레임에 잡힌 손 (활성화 요청 때 좌우 기록용)
+        self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
+        self.hold_once = False  # 활성화 직후 한 프레임 HOLD (제어부 기준점 재설정)
+        self.one_since = None   # auto_resume: 화면에 손이 하나만 보이기 시작한 시각
         self.preview = p("preview", False).value
         self.other_until = None  # 미리보기 o 키: 이 시각(perf_counter)까지 두 손을 기다린다
         self.two_since = None    # 두 손이 연속으로 보이기 시작한 시각
+        self.other_pick = "tracked"  # o: 추적 중인 손을 조작 손으로, p: 다른 손(파랑)을 조작 손으로
         self.create_service(Trigger, "/hand/activate", self.on_activate)
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -129,6 +134,13 @@ class HandStateNode(Node):
         if hand is None:
             return False
         self.tracker.follow(hand)
+        # 튐 판정·필터를 새 조작 손 기준으로 다시 시작한다. 안 하면 다른 손을 지정했을 때
+        # 직전 추적 손과의 거리를 튐으로 보고 바로 해제된다(12/3 코드 점검).
+        self.raw_prev = (hand.x, hand.y)
+        self.filter.reset()
+        # 다음 프레임 하나를 HOLD로 낸다. 조작 중 다시 활성화(다른 손)해도 MOVE → MOVE가 아니라
+        # MOVE → HOLD → MOVE가 되어 제어부가 기준점을 새로 잡는다(로봇이 두 손 위치 차이만큼 튀지 않게).
+        self.hold_once = True
         return self.guard.arm(hand)
 
     def on_activate(self, request, response):
@@ -149,12 +161,11 @@ class HandStateNode(Node):
             time.sleep(0.01)
             return False
         t_proc = time.perf_counter()
-        hand = self.tracker.process(frame, int((t_proc - self.t0) * 1000), side=self.guard.side)
+        hand = self.tracker.process(frame, int((t_proc - self.t0) * 1000), side=self.guard.side,
+                                    armed=self.guard.armed)
         self.hand_last = hand
         t = stamp.nanoseconds * 1e-9
-        if self.tracker.ambiguous:
-            if self.last_overlap != self.n - 1:  # 겹침이 시작된 프레임만 근거를 남긴다
-                self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): holding")
+        if self.tracker.ambiguous:  # 로그는 실제로 조작을 멈춘 때만 남긴다(아래 release)
             self.overlap_frames += 1
             self.last_overlap = self.n
         if self.tracker.switched:
@@ -196,14 +207,33 @@ class HandStateNode(Node):
             msg.hand_detected = False
             msg.handedness = HandState.HANDEDNESS_UNKNOWN
             msg.confidence = 0.0
-        state = self.guard.update(t, hand, jumped)
-        msg.mode = {OPERATE: self.mode_tracking, HOLD: HandState.MODE_HOLD}.get(state, HandState.MODE_IDLE)
+        # auto_resume: 손 소실·튐·겹침으로 풀린 뒤(guard.last 없음)에는 화면에 손이 하나뿐일 때만 자동 재개한다.
+        # 두 손이 보이면 어느 손이 조작 손인지 모른다(교차 뒤 명령 손으로 재개되는 문제, 12/3 손 시험).
+        # 손 하나가 auto_resume_s(0.5초) 이상 혼자 보여야 재개한다(교차 순간 두 손이 하나로 잡히는 프레임 제외).
+        self.one_since = (self.one_since if self.one_since is not None else t) if len(self.tracker.hands) == 1 else None
+        wait_one = (self.guard.auto_resume and self.guard.armed and self.guard.last is None
+                    and (self.one_since is None or t - self.one_since < 0.5))
+        prev_last = self.guard.last
+        # 두 손 겹침: 유예 없이 바로 해제한다. 유예(2프레임) 사이에 두 손이 서로를 지나가면
+        # 조작 손 자리에 명령 손이 와 있어 그 손으로 재개된다(12/3 교차 시뮬레이션에서 재현).
+        if self.tracker.ambiguous and self.guard.last is not None:
+            self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): stop")
+            self.guard.release("hands overlapped")
+        state = self.guard.update(t, None if wait_one else hand, jumped)  # 재개 보호 상태 (유예 집계는 이 값으로)
+        out = HOLD if state == OPERATE and self.hold_once else state  # 활성화 직후 한 프레임 HOLD (activate() 참고)
+        self.hold_once = False
+        msg.mode = {OPERATE: self.mode_tracking, HOLD: HandState.MODE_HOLD}.get(out, HandState.MODE_IDLE)
         if self.state == HOLD and state == OPERATE:
             self.grace_ok += 1
             self.get_logger().info("resumed after short dropout (grace)")
+        if self.guard.auto_resume and self.guard.armed:
+            if prev_last is not None and self.guard.last is None:
+                self.get_logger().info(f"paused ({self.guard.reason}): auto resume when only one hand is in view 0.5s")
+            elif prev_last is None and self.guard.last is not None and self.n > 0:
+                self.get_logger().info("auto resumed (one hand in view)")
         if was_armed and not self.guard.armed:
             self.grace_fail += self.state == HOLD
-            why = self.guard.reason + (", hands overlapped" if self.n - self.last_overlap <= 3 else "")
+            why = self.guard.reason
             self.get_logger().info(f"disarmed ({why}): call /hand/activate to resume")
         self.state = state
         msg.x, msg.y = self.last_x, self.last_y
@@ -228,7 +258,7 @@ class HandStateNode(Node):
     def show(self, frame, hand, msg):
         """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). Space = 활성화."""
         h, w = frame.shape[:2]
-        armed = self.guard.armed
+        armed = msg.mode != HandState.MODE_IDLE  # 조작 중(MOVE/HEIGHT/HOLD)일 때만 조작 손 색으로 표시
         gray = (160, 160, 160)
         # 정규화가 너비 기준이라 y도 w를 곱한다.
         # 조작 중: 조작 손 원본(빨강)·필터 출력(초록), 다른 손(명령 손 후보) 파랑.
@@ -246,6 +276,8 @@ class HandStateNode(Node):
         lock = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
         color = {"MOVE": (0, 200, 0), "HEIGHT": (0, 200, 0), "HOLD": (0, 200, 255)}.get(mode, (0, 0, 255))
         status = f"{mode}  control={lock}" if armed else f"{mode}  not armed (control hand set on activation)"
+        if self.n - self.last_overlap <= 3:
+            status += "  hands overlapped"
         cv2.putText(frame, status, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         if self.other_until is not None:
@@ -255,26 +287,30 @@ class HandStateNode(Node):
             two = hand is not None and len(self.tracker.others) == 1
             self.two_since = (self.two_since or now) if two else None
             if self.two_since is not None and now - self.two_since >= 0.5:
-                ok = self.activate(self.hand_last)
+                pick = self.hand_last if self.other_pick == "tracked" else self.tracker.others[0]
+                ok = self.activate(pick)
                 side = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(
                     self.guard.side, "-")
-                self.get_logger().info(f"o: {f'armed (two-hand), control hand {side}' if ok else 'failed'}")
+                self.get_logger().info(f"{self.other_pick}: "
+                                       f"{f'armed (two-hand), control hand {side}' if ok else 'failed'}")
                 self.other_until = self.two_since = None
             elif now > self.other_until:
-                self.get_logger().info("o: failed: two hands not seen for 0.5s within 5s")
+                self.get_logger().info(f"{self.other_pick}: failed: two hands not seen for 0.5s within 5s")
                 self.other_until = self.two_since = None
             else:
                 cv2.putText(frame, f"show both hands: {self.other_until - now:.1f}s", (10, 65),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 128, 0), 2)
-        cv2.putText(frame, "Space: activate  o: two-hand activate (5s)  x: stop", (10, h - 15),
+        cv2.putText(frame, "Space: activate  o/p: two-hand activate (5s)  x: stop", (10, h - 15),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         cv2.imshow("hand_state_node", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord(" "):
             ok = self.activate(self.hand_last)
             self.get_logger().info(f"Space: {'armed' if ok else 'no hand: show your hand first'}")
-        elif key == ord("o"):  # 양손 방식 시험용: 명령 손 샤카 대신. 3초 안에 명령 손을 올리면 추적 중인 손으로 활성화
+        elif key in (ord("o"), ord("p")):  # 양손 방식 시험용(명령 손 샤카 대신). 5초 안에 두 손이 0.5초 보이면 활성화
+            # o: 추적 중인 손(회색 실선)을 조작 손으로. p: 다른 손(회색 원)을 조작 손으로 = 제스처 흐름과 같은 경로
             self.other_until, self.two_since = time.perf_counter() + 5.0, None
+            self.other_pick = "tracked" if key == ord("o") else "other"
         elif key == ord("x"):  # 정지 제스처 대신
             if self.guard.armed:
                 self.guard.disarm("stop (x key)")

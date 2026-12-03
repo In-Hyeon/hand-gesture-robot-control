@@ -43,12 +43,19 @@ class ResumeGuard:
         self.lost_n = 0                              # 연속으로 손을 놓친 프레임 수
         self.reason = ""                             # 마지막 해제 이유 (로그용)
 
-    def disarm(self, reason: str = "stop"):
-        """해제. 정지 제스처(양손 방식: 명령 손 샤카 0.5초)가 부른다. 손 소실·튐 해제는 update()가 한다."""
-        self.armed = self.auto_resume
+    def release(self, reason: str):
+        """손 소실·튐·겹침으로 인한 해제(유예 없음). auto_resume이면 무장은 유지한다(손이 다시 보이면 재개).
+        노드가 두 손 겹침(tracker.ambiguous) 때 부른다.
+        정지(disarm) 뒤에는 auto_resume이어도 무장하지 않는다(정지 뒤 손을 내렸다 올리면 재개되던 버그, 12/3 손 시험)."""
+        self.armed = self.armed and self.auto_resume
         self.side = None
         self.last = None
         self.reason = reason
+
+    def disarm(self, reason: str = "stop"):
+        """명시적 정지(정지 제스처, 정지 버튼). auto_resume이어도 해제하고, 다시 arm()해야 조작한다."""
+        self.release(reason)
+        self.armed = False
 
     def update(self, t: float, hand, jumped: bool = False) -> str:
         """매 프레임 호출. t는 프레임 시각(초). OPERATE / HOLD / IDLE을 돌려준다."""
@@ -60,16 +67,16 @@ class ResumeGuard:
                     and t - self.t_seen <= self.grace_s):
                 return HOLD
             if self.last is not None:
-                self.disarm("hand lost" if self.grace_frames == 0 else "hand lost longer than grace")
+                self.release("hand lost" if self.grace_frames == 0 else "hand lost longer than grace")
             return IDLE
 
         after_dropout = self.lost_n > 0 and self.last is not None
         self.lost_n = 0
         if jumped:
-            self.disarm("jump")
+            self.release("jump")
             return IDLE
         if after_dropout and math.hypot(hand.x - self.last[0], hand.y - self.last[1]) > self.max_jump:
-            self.disarm("moved during dropout")
+            self.release("moved during dropout")
             return IDLE
         self.last = (hand.x, hand.y)
         self.t_seen = t
@@ -137,7 +144,17 @@ if __name__ == "__main__":
     assert g.update(0, R) == OPERATE
     g.disarm("stop gesture")
     assert g.update(dt, R) == IDLE and g.reason == "stop gesture" and g.side is None
-    # 12. auto_resume: 손이 보이면 조작, 짧은 끊김은 HOLD, 길게 놓쳐도 다시 보이면 조작
+    # 12. auto_resume이어도 명시적 정지(disarm)는 해제하고, arm() 전까지 조작하지 않는다
+    a = ResumeGuard(auto_resume=True)
+    assert a.update(0, R) == OPERATE
+    a.disarm("stop gesture")
+    assert a.update(dt, R) == IDLE and a.update(2 * dt, R) == IDLE
+    for i in range(5):                       # 정지 뒤 손을 내렸다(유예 초과) 다시 올려도 해제 유지
+        a.update((2 + i) * dt, None)
+    assert not a.armed and a.update(8 * dt, R) == IDLE
+    a.arm(R)
+    assert a.update(9 * dt, R) == OPERATE
+    # 13. auto_resume: 손이 보이면 조작, 짧은 끊김은 HOLD, 길게 놓쳐도 다시 보이면 조작
     a = ResumeGuard(auto_resume=True)
     assert run(a, [R, None, R]) == [OPERATE, HOLD, OPERATE]
     assert run(a, [R, None, None, None, None, R]) == [OPERATE, HOLD, HOLD, IDLE, IDLE, OPERATE]
