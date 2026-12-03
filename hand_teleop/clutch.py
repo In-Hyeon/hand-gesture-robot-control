@@ -18,6 +18,10 @@ HOLD로 기다린다. 그 안에 활성화한 손(좌우 같음)이 놓친 위�
 유예를 넘기거나, 다른 위치·반대 손으로 잡히면 해제. 위치 튐(jumped)은 유예 없이 즉시 해제.
 grace_frames=0이면 유예 없음(손 소실 즉시 해제).
 
+겹침 대기 (2026-12-03): 두 손이 겹쳐 조작 손을 구분할 수 없으면(노드가 overlap() 호출) 위치 유예로는 재개하지 않는다.
+그 사이 두 손이 서로를 지나가면 명령 손으로 재개되기 때문이다. 대신 HOLD로 `overlap_s`초까지 기다리고,
+조작 손 좌우 라벨을 가진 손이 조작 손 쪽에서 `overlap_frames` 프레임 연속 확인되면 재개한다(_overlap_step 참고).
+
 활성화 제스처(제스처 판별 파트)가 붙기 전까지는 ROS 서비스 /hand/activate가 arm()을 부른다.
 제스처가 붙으면 같은 arm()을 제스처 쪽에서 부르면 된다.
 
@@ -31,7 +35,7 @@ OPERATE, HOLD, IDLE = "operate", "hold", "idle"
 
 class ResumeGuard:
     def __init__(self, auto_resume: bool = False, grace_frames: int = 2, grace_s: float = 0.1,
-                 max_jump: float = 0.1):
+                 max_jump: float = 0.1, overlap_frames: int = 5, overlap_s: float = 1.5):
         self.auto_resume = auto_resume
         self.grace_frames = grace_frames
         self.grace_s = grace_s
@@ -42,12 +46,65 @@ class ResumeGuard:
         self.t_seen = 0.0                            # 마지막으로 손을 본 시각
         self.lost_n = 0                              # 연속으로 손을 놓친 프레임 수
         self.reason = ""                             # 마지막 해제 이유 (로그용)
+        # 겹침 대기: 두 손이 겹치면 HOLD로 overlap_s초까지 기다리고, 조작 손 좌우 라벨의 손이 겹치기 전 위치 근처에서
+        # overlap_frames 프레임 연속 확인되면 재개한다. overlap_frames=0이면 겹치는 즉시 해제.
+        self.overlap_frames = overlap_frames
+        self.overlap_s = overlap_s
+        self.ov_t0: float | None = None              # 겹침 대기 시작 시각. None이면 대기 중 아님
+        self.ov_ref: tuple[float, float] | None = None  # 겹치기 직전 조작 손 위치
+        self.ov_other: tuple[float, float] | None = None  # 겹치기 직전 다른 손(명령 손) 위치. 모르면 None
+        self.ov_n = 0                                # 연속 확인 프레임 수
+        self.confirmed = None                        # 이번 프레임에 확인된 손 (노드가 tracker.follow()에 넘김)
+
+    @property
+    def overlapping(self) -> bool:
+        return self.ov_t0 is not None
+
+    def overlap(self, t: float, other: tuple[float, float] | None = None):
+        """두 손 겹침(tracker.ambiguous) 또는 다른 손이 보이는데 조작 손을 놓침. 겹침 대기를 시작하거나, 대기를 못 하면(좌우 미고정, 기능 끔) 바로 해제한다.
+        위치만으로는 겹친 뒤 어느 손이 조작 손인지 모르므로(유예 중 두 손이 서로를 지나감), 좌우 라벨로 다시 확인한다.
+        other: 겹치기 직전 명령 손 위치(tracker.other_pos). 확인할 손이 이쪽보다 조작 손 쪽에 있어야 한다."""
+        if self.overlapping or self.last is None:
+            return
+        if self.side is None or self.overlap_frames <= 0:
+            self.release("hands overlapped")
+            return
+        self.ov_t0, self.ov_ref, self.ov_other, self.ov_n = t, self.last, other, 0
+
+    def _overlap_step(self, t: float, cand) -> str:
+        """겹침 대기 중 한 프레임. cand = 조작 손 좌우 라벨을 가진 유일한 손(다른 손과 떨어져 있음), 없으면 None.
+        라벨에 더해 위치도 맞아야 한다: 겹치기 전 명령 손 자리보다 조작 손 자리에 더 가까울 것(조작 손 쪽).
+        교차했다가 원래 자리로 돌아오면 재개, 교차한 채 멈추거나 라벨이 함께 뒤바뀌면 확인 안 됨 → 해제."""
+        if t - self.ov_t0 > self.overlap_s:
+            self.release(f"hands overlapped, control hand not confirmed in {self.overlap_s}s")
+            return IDLE
+        near = self.on_control_side(cand)
+        self.ov_n = self.ov_n + 1 if near else 0
+        if self.ov_n >= self.overlap_frames:
+            # 확인됨. 이번 프레임까지 HOLD, 노드가 이 손을 추적하게 한 뒤 다음 프레임부터 OPERATE
+            self.ov_t0 = None
+            self.last, self.t_seen, self.lost_n = (cand.x, cand.y), t, 0
+            self.confirmed = cand
+        return HOLD
+
+    def on_control_side(self, cand) -> bool:
+        """겹침 대기 확인 조건: 조작 손 라벨이고, 겹치기 전 명령 손 자리보다 조작 손 자리에 더 가깝다."""
+        if cand is None or cand.handedness != self.side or self.ov_ref is None:
+            return False
+        d_ref = math.hypot(cand.x - self.ov_ref[0], cand.y - self.ov_ref[1])
+        if self.ov_other is not None:
+            d_other = math.hypot(cand.x - self.ov_other[0], cand.y - self.ov_other[1])
+            # 명령 손 자리에서도 2*max_jump(0.2) 이상 떨어져야 한다. 손이 하나로 합쳐져 잡힌 교차 도중 프레임에서
+            # 재개되지 않게(12/3 손 시험: 한 손만 보일 때 0.48 위치에서 재개 → 곧 다시 겹침)
+            return d_ref < d_other and d_other >= 2 * self.max_jump
+        return d_ref <= 2 * self.max_jump  # 명령 손 위치를 모르면 원래 자리 근처만
 
     def release(self, reason: str):
         """손 소실·튐·겹침으로 인한 해제(유예 없음). auto_resume이면 무장은 유지한다(손이 다시 보이면 재개).
         노드가 두 손 겹침(tracker.ambiguous) 때 부른다.
         정지(disarm) 뒤에는 auto_resume이어도 무장하지 않는다(정지 뒤 손을 내렸다 올리면 재개되던 버그, 12/3 손 시험)."""
         self.armed = self.armed and self.auto_resume
+        self.ov_t0 = None
         self.side = None
         self.last = None
         self.reason = reason
@@ -57,8 +114,12 @@ class ResumeGuard:
         self.release(reason)
         self.armed = False
 
-    def update(self, t: float, hand, jumped: bool = False) -> str:
-        """매 프레임 호출. t는 프레임 시각(초). OPERATE / HOLD / IDLE을 돌려준다."""
+    def update(self, t: float, hand, jumped: bool = False, relabel=None) -> str:
+        """매 프레임 호출. t는 프레임 시각(초). OPERATE / HOLD / IDLE을 돌려준다.
+        relabel: 겹침 대기 중 확인 후보(tracker.relabel(side)). 대기 중에는 hand 대신 이것만 본다."""
+        self.confirmed = None
+        if self.overlapping:
+            return self._overlap_step(t, relabel)
         if hand is not None and self.side is not None and hand.handedness != self.side:
             hand = None  # 활성화한 손이 아니면 손 소실로 본다
         if hand is None:
@@ -87,6 +148,7 @@ class ResumeGuard:
         if hand is not None:
             self.armed = True
             self.side = hand.handedness
+            self.ov_t0 = None
         return self.armed
 
 
@@ -159,4 +221,35 @@ if __name__ == "__main__":
     assert run(a, [R, None, R]) == [OPERATE, HOLD, OPERATE]
     assert run(a, [R, None, None, None, None, R]) == [OPERATE, HOLD, HOLD, IDLE, IDLE, OPERATE]
     assert run(a, [R, (R, True), R]) == [OPERATE, IDLE, OPERATE]
+    # 14. 겹침 대기: HOLD로 기다리다 조작 손 라벨의 손이 원래 자리 근처에서 5프레임 확인되면 재개
+    Rn, Lfar = H(2, 0.35, 0.5), H(1, 0.8, 0.5)       # 조작 손 0.5, 명령 손 0.7에서 겹침 → 조작 손이 0.35로 돌아옴
+    g = ResumeGuard()
+    g.arm(R)
+    assert run(g, [R]) == [OPERATE]
+    g.overlap(dt, other=(0.7, 0.5))
+    assert g.overlapping
+    st = [g.update((2 + i) * dt, None, relabel=c) for i, c in enumerate([None, None, Rn, Rn, Rn, Rn, Rn])]
+    assert st == [HOLD] * 7 and g.confirmed is Rn and not g.overlapping
+    assert g.update(9 * dt, Rn) == OPERATE
+    # 14b. 교차 도중 합쳐진 한 손(명령 손 자리에서 0.2 미만)으로는 재개하지 않는다
+    g = ResumeGuard()
+    g.arm(R)
+    run(g, [R])
+    g.overlap(dt, other=(0.64, 0.5))
+    mid = H(2, 0.48, 0.5)
+    assert [g.update((2 + i) * dt, None, relabel=mid) for i in range(8)] == [HOLD] * 8 and g.overlapping
+    # 15. 라벨이 반대 손이거나 원래 자리에서 멀면 확인 안 됨 → overlap_s 넘으면 해제 (여기서는 1초 = 30프레임)
+    g = ResumeGuard(overlap_s=1.0)
+    g.arm(R)
+    run(g, [R])
+    g.overlap(dt, other=(0.7, 0.5))
+    seq = [L, H(2, 0.8, 0.5), Rn, Lfar] * 8          # 반대 라벨, 명령 손 쪽의 조작 손 라벨: 연속 5프레임이 안 됨
+    st = [g.update((2 + i) * dt, None, relabel=c) for i, c in enumerate(seq)]
+    assert st[:29] == [HOLD] * 29 and st[-1] == IDLE and not g.armed and "not confirmed" in g.reason
+    # 16. overlap_frames=0이면 겹치는 즉시 해제 (이전 동작)
+    g = ResumeGuard(overlap_frames=0)
+    g.arm(R)
+    run(g, [R])
+    g.overlap(dt)
+    assert not g.armed and not g.overlapping
     print("clutch self-check OK")
