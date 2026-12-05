@@ -19,11 +19,12 @@ class SafetyPanelTest(unittest.TestCase):
         window.withdraw()
         events = []
         build_panel(window, lambda: events.append("STOP"), lambda: events.append("RESET"),
-                    tk.StringVar(value="READY"), tk.StringVar())
-        stop, reset = [child for child in window.winfo_children() if isinstance(child, tk.Button)]
+                    tk.StringVar(value="READY"), tk.StringVar(), start=lambda: events.append("START"))
+        stop, reset, start = [child for child in window.winfo_children() if isinstance(child, tk.Button)]
         stop.invoke()
         tag = reset.bindtags()[0]
         self.assertEqual(tag, "SafetyStopShortcut")
+        self.assertEqual(start.bindtags()[0], tag)
         # Tk interprets return code 3 (break) as "skip later bindtags". Evaluate
         # the actual scripts with dummy X-event fields, without taking focus.
         for event in ("<KeyPress-space>", "<KeyRelease-space>"):
@@ -33,3 +34,5 @@ class SafetyPanelTest(unittest.TestCase):
         self.assertEqual(events, ["STOP", "STOP"])
         reset.invoke()
         self.assertEqual(events[-1], "RESET")
+        start.invoke()
+        self.assertEqual(events[-1], "START")

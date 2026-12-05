@@ -116,17 +116,16 @@ PowerShell에서 Windows Python으로 다음 명령을 실행한다. Windows Pyt
 python -m tools.windows_camera_relay
 ```
 
-웹캠 창에 영상이 안정적으로 들어오면 별도의 Ubuntu 터미널에서 모의 제어기를 활성화한다. 카메라에 한 손을 보여준 상태로 미리보기 창에서 Space를 누르고, 손을 편 상태로 옆으로 움직인다. 아래 안전 패널을 실행하면 빨간 STOP 버튼 또는 패널에 포커스가 있을 때의 Space로 정지할 수 있다.
+웹캠 창에 영상이 안정적으로 들어오면 아래 안전 패널을 연다. 카메라에 한 손을 보여준 상태로 패널의 START CONTROL을 클릭하고 손을 옆으로 움직인다. 이 버튼은 같은 클릭으로 손 인식과 모의 제어기를 순서대로 활성화한다. 빨간 STOP 버튼 또는 패널에 포커스가 있을 때의 Space로 정지할 수 있다.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 source install/setup.bash
 export ROS_DOMAIN_ID=188 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-ros2 service call /safety_mock/activate std_srvs/srv/Trigger '{}'
-python3 -m hand_teleop.safety_panel
+python3 -m hand_teleop.safety_panel --ros-args -p gazebo_demo:=true
 ```
 
-STOP 뒤에는 연결을 복구하고 안전 패널에서 RESET을 누른 다음 `/safety_mock/activate`를 다시 호출한다. Gazebo가 측정한 관절 속도가 정지 기준 이내이고 관절 피드백과 손 상태 메시지가 최신일 때 RESET을 허용한다. 브리지는 Gazebo 시계와 관절 피드백을 ROS로, 안전 검사를 마친 두 관절의 속도를 Gazebo로 전송한다. 이 모델의 관절은 데모용이며 팀 IK 통합과 실물 검증은 별도로 진행한다.
+STOP 뒤에는 연결을 복구하고 안전 패널에서 RESET을 누른 다음 손을 보여주고 START CONTROL을 클릭한다. Gazebo가 측정한 관절 속도가 정지 기준 이내이고 관절 피드백과 손 상태 메시지가 최신일 때 RESET을 허용한다. 손이 시야에서 사라져 인식만 해제되면 손을 다시 보여주고 START CONTROL을 클릭한다. 브리지는 Gazebo 시계와 관절 피드백을 ROS로, 안전 검사를 마친 두 관절의 속도를 Gazebo로 전송한다. 이 모델의 관절은 데모용이며 팀 IK 통합과 실물 검증은 별도로 진행한다.
 
 웹캠 없이 검증하려면 새 시뮬레이션을 `bash tools/run_gazebo_safety_demo.sh --headless`로 시작하고 같은 ROS 환경에서 아래 명령을 실행한다. 테스트는 관절 이동, HOLD, STOP 후 이동 차단, RESET과 재활성화, `/hand/state` 단절을 Gazebo 관절 피드백으로 확인한다.
 
