@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<robot name="mock_arm">
+  <link name="base_link"/>
+  <link name="link1"/>
+  <link name="link2"/>
+  <joint name="joint1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link1"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.0" upper="1.0" velocity="1.0" effort="1.0"/>
+  </joint>
+  <joint name="joint2" type="continuous">
+    <parent link="link1"/>
+    <child link="link2"/>
+    <axis xyz="0 1 0"/>
+    <limit velocity="1.0" effort="1.0"/>
+  </joint>
+</robot>
