@@ -26,8 +26,9 @@ if rclpy is not None:
 
 @unittest.skipUnless(rclpy is not None, "ROS 2 must be sourced")
 class SafetyROSTest(unittest.TestCase):
-    def setUp(self):
-        rclpy.init(args=["--ros-args", "-p", "generate_feedback:=false", "-p", "use_sim_time:=true"])
+    def start(self, input_source="joint_command"):
+        rclpy.init(args=["--ros-args", "-p", "generate_feedback:=false", "-p", "use_sim_time:=true",
+                         "-p", f"input_source:={input_source}"])
         self.addCleanup(rclpy.try_shutdown)
         self.hand_ready = True
         self.controller = MockSafetyController(hand_input_ready=lambda: self.hand_ready)
@@ -50,7 +51,8 @@ class SafetyROSTest(unittest.TestCase):
         self.activate = self.probe.create_client(Trigger, "/safety_mock/activate")
         self.stop = self.probe.create_client(Trigger, "/robot_safety/stop")
         self.reset = self.probe.create_client(Trigger, "/robot_safety/reset")
-        self.wait(lambda: self.joints.get_subscription_count() and self.motion.get_subscription_count()
+        self.wait(lambda: self.joints.get_subscription_count()
+                  and (input_source == "hand_state" or self.motion.get_subscription_count())
                   and self.clock.get_subscription_count() >= 2
                   and self.controller.output.get_subscription_count()
                   and all(client.service_is_ready() for client in (self.activate, self.stop, self.reset)))
@@ -92,6 +94,7 @@ class SafetyROSTest(unittest.TestCase):
         self.motion.publish(message)
 
     def test_stop_latency_and_new_activation_required(self):
+        self.start()
         latencies = []
         self.feed()
         self.wait(lambda: self.controller.gate.feedback_ready)
@@ -125,6 +128,7 @@ class SafetyROSTest(unittest.TestCase):
               f"p95={p95:.3f} ms, max={max(latencies):.3f} ms")
 
     def test_joint_limit_and_feedback_timeout_reach_backend(self):
+        self.start()
         self.feed()
         self.wait(lambda: self.controller.gate.feedback_ready)
         self.assertTrue(self.call(self.activate))
@@ -143,6 +147,7 @@ class SafetyROSTest(unittest.TestCase):
         self.assertEqual(self.status[-1]["fault"]["reason"], "JOINT_FEEDBACK_TIMEOUT")
 
     def test_clock_rewind_latches_until_recovery_and_blocks_old_epoch_commands(self):
+        self.start()
         self.feed()
         self.wait(lambda: self.controller.gate.feedback_ready)
         self.assertTrue(self.call(self.activate))
@@ -169,6 +174,7 @@ class SafetyROSTest(unittest.TestCase):
         self.assertEqual(self.output[-1]["velocities"], dict.fromkeys(NAMES, 0.1))
 
     def test_reset_service_requires_hand_watchdog_recovery(self):
+        self.start()
         self.feed()
         self.wait(lambda: self.controller.gate.feedback_ready)
         self.assertTrue(self.call(self.activate))
@@ -191,6 +197,71 @@ class SafetyROSTest(unittest.TestCase):
         self.wait(lambda: len(self.output) > 2)
         self.assertEqual([event["event"] for event in self.output], ["MOVE", "HALT", "MOVE"])
         self.assertEqual(self.output[-1]["velocities"], dict.fromkeys(NAMES, 0.1))
+
+    def test_hand_state_drives_only_mock_and_requires_reactivation_after_timeout(self):
+        try:
+            from hand_teleop_msgs.msg import HandState
+        except ImportError:
+            self.skipTest("Build and source hand_teleop_msgs to exercise the hand-state connection")
+        self.start(input_source="hand_state")
+        publisher = self.probe.create_publisher(HandState, "/hand/state", 1)
+        self.wait(lambda: publisher.get_subscription_count() > 0)
+
+        def hand(mode, x=0.4, detected=True):
+            self.set_clock(self.ros_now + 1_000_000)
+            message = HandState()
+            stamp = self.probe.get_clock().now()
+            message.header.stamp = stamp.to_msg()
+            message.mode, message.x, message.y, message.hand_detected = mode, x, 0.4, detected
+            publisher.publish(message)
+            self.wait(lambda: self.controller.hand_stamp == stamp.nanoseconds)
+
+        self.feed()
+        self.wait(lambda: self.controller.gate.feedback_ready)
+        self.assertFalse(self.call(self.activate))
+        hand(HandState.MODE_IDLE, detected=False)
+        self.assertTrue(self.call(self.activate))
+        hand(HandState.MODE_MOVE)
+        self.assertFalse(self.output)  # First tracked sample establishes the origin.
+        hand(HandState.MODE_MOVE, x=0.6)
+        self.wait(lambda: len(self.output) == 1)
+        self.assertEqual(self.output[-1]["event"], "MOVE")
+        self.assertAlmostEqual(self.output[-1]["velocities"]["joint1"], 0.1)
+
+        hand(HandState.MODE_HOLD, detected=False)
+        self.wait(lambda: len(self.output) == 2)
+        self.assertEqual(self.output[-1]["event"], "HOLD")
+        self.assertTrue(all(v == 0.0 for v in self.output[-1]["velocities"].values()))
+        hand(HandState.MODE_MOVE, x=0.7)
+        self.assertEqual(len(self.output), 2)  # No jump on HOLD -> MOVE.
+        hand(HandState.MODE_MOVE, x=0.8)
+        self.wait(lambda: len(self.output) == 3)
+        self.assertEqual(self.output[-1]["event"], "MOVE")
+        hand(HandState.MODE_IDLE, detected=False)
+        self.wait(lambda: len(self.output) == 4)
+        self.assertEqual(self.output[-1]["event"], "HOLD")
+
+        self.feed()  # Arm feedback is healthy when the camera stream stops.
+        self.wait(lambda: self.status and self.status[-1]["fault"] is not None)
+        self.assertEqual(self.status[-1]["fault"]["reason"], "HAND_INPUT_TIMEOUT")
+        self.wait(lambda: len(self.output) == 5)
+        self.assertEqual(self.output[-1]["event"], "HALT")
+        self.assertFalse(self.call(self.reset))
+        hand(HandState.MODE_MOVE, x=0.9)
+        self.assertTrue(self.call(self.reset))
+        hand(HandState.MODE_MOVE, x=0.8)
+        self.assertEqual(self.controller.gate.state.value, "READY")
+        self.assertTrue(self.call(self.activate))
+        hand(HandState.MODE_MOVE, x=0.5)
+        hand(HandState.MODE_MOVE, x=0.6)
+        self.wait(lambda: len(self.output) == 6)
+        self.assertTrue(self.call(self.stop))
+        self.wait(lambda: len(self.output) == 7)
+        self.assertEqual(self.output[-1]["event"], "HALT")
+        hand(HandState.MODE_MOVE, x=0.8)
+        self.assertEqual(self.controller.gate.state.value, "STOPPED")
+        self.assertEqual([event["event"] for event in self.output],
+                         ["MOVE", "HOLD", "MOVE", "HOLD", "HALT", "MOVE", "HALT"])
 
 
 if __name__ == "__main__":

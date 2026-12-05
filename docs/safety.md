@@ -84,10 +84,27 @@ ros2 service call /robot_safety/reset std_srvs/srv/Trigger '{}'
 
 패널에 포커스가 있을 때 빨간 STOP 버튼과 Space는 같은 ROS 서비스에 연결된다. RESET 버튼에 포커스가 있어도 Space는 STOP을 요청한다. 기존 손 인식 미리보기 창의 Space는 활성화이고 `x`는 인식부 해제다. 두 창에는 각 창의 키 동작이 적용된다. 통합 화면에서는 **Space의 최종 역할**, **활성화 전용 입력**과 **키 바인딩 담당**을 팀이 합의해야 한다. ROS 서비스를 통한 STOP은 손 검출 여부를 확인하지 않는다.
 
+### 카메라 손 상태를 모의 제어기에 연결
+
+팀 IK가 준비되기 전, 같은 `ROS_DOMAIN_ID`의 `/hand/state`를 모의 제어기에 직접 연결할 수 있다. 기본 모의 실행 대신 메시지 패키지를 빌드하고 아래 옵션으로 실행한다.
+
+```bash
+# 저장소 루트, Ubuntu 24.04 / ROS 2 Jazzy
+source /opt/ros/jazzy/setup.bash
+colcon build --base-paths hand_teleop_msgs --packages-select hand_teleop_msgs
+source install/setup.bash
+export ROS_DOMAIN_ID=176 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+python3 -m tools.mock_safety_controller --ros-args -p input_source:=hand_state
+```
+
+카메라가 열리고 인식용 `.venv-ros`와 모델이 준비되어 있다면, 다른 터미널에서 같은 ROS 환경을 불러오고 `.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move`로 실행한다. 인식 상태 메시지가 들어오면 `/safety_mock/activate`를 호출하고, 손을 보여준 뒤 `/hand/activate`를 호출한다. 두 서비스 모두 `std_srvs/srv/Trigger`를 사용한다. `ros2 topic echo /safety_mock/output`에서 손 이동 시 `MOVE`, 정상 `HOLD` 또는 `IDLE` 전환 시 0속도 `HOLD`, 수동 STOP이나 0.2초 메시지 단절 시 0속도 `HALT`를 확인할 수 있다.
+
+모의 제어기는 `HOLD → MOVE/HEIGHT`에서 손 기준점을 새로 잡는다. 손 좌표를 두 모의 관절의 작은 속도 변화로 표시하므로 실제 IK나 로봇 컨트롤러에는 연결되지 않는다. RESET 이후에도 모의 활성화 서비스를 다시 호출하기 전까지 이동은 차단된다. 단절 시험 뒤에는 손 상태 스트림을 먼저 복구해야 RESET이 성공한다.
+
 ## 테스트와 출처
 
 `python3 -B -m unittest discover -s tests -v`로 단위 테스트를 실행한다. Jazzy 환경을 불러오고 위와 같이 ROS 도메인을 분리한 상태에서 같은 명령을 실행하면 ROS 모의 통합 테스트를 포함한다. 정지 지연은 동일 호스트에서 STOP 서비스 요청 직전부터 모의 제어기의 0속도 발행 직전까지 단조 시계로 재고, 20회 중앙값·95백분위·최댓값을 출력한다. 이 값은 실제 팔의 정지 시간이나 거리가 아니다. 실제 하드웨어는 검증 대상에 포함되지 않았다. 소프트웨어 STOP과 물리적 비상정지는 별도의 안전 수단이다.
 
-Ubuntu 24.04 / ROS 2 Jazzy에서 테스트 20개를 서로 다른 ROS 도메인으로 3회 반복해 통과했다. ROS 테스트는 `/clock`을 제어해 시계 역행 시 정지, 복구 전 RESET 거부, 이전 시각의 명령 차단을 검증한다. 정지 지연과 관절 피드백 만료는 이 테스트에서도 단조 시계로 측정한다.
+ROS 테스트는 `/clock`을 제어해 시계 역행 시 정지, 복구 전 RESET 거부, 이전 시각의 명령 차단을 검증한다. 정지 지연과 관절 피드백 만료는 이 테스트에서도 단조 시계로 측정한다. 위의 `hand_teleop_msgs` 설치 환경을 불러오면 `/hand/state` 연결 테스트도 실행된다.
 
 `p_silmu` 커밋 `c82375b`의 입력 유효성·타임아웃·정지 잠금과 차동 IK의 유한값·관절 경계 검사, 액션 취소 테스트를 참고했다. 본 모듈에서 ROS 연동 경계와 상태 전이는 팀 인터페이스에 맞춰 구성했다. [원본 코드 및 테스트](https://github.com/j0300526-cmyk/p_silmu/tree/c82375b15f62c4354bb4b29a125eb8e985dd4e0b)
