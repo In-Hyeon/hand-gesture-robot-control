@@ -21,6 +21,10 @@ class SafetyPanelTest(unittest.TestCase):
         build_panel(window, lambda: events.append("STOP"), lambda: events.append("RESET"),
                     tk.StringVar(value="READY"), tk.StringVar(), start=lambda: events.append("START"))
         stop, reset, start = [child for child in window.winfo_children() if isinstance(child, tk.Button)]
+        self.assertEqual(window.title(), "가제보 안전 제어")
+        self.assertEqual((stop.cget("text"), stop.cget("bg")), ("정지 [스페이스바]", "#b91c1c"))
+        self.assertEqual(reset.cget("text"), "정지 해제")
+        self.assertEqual((start.cget("text"), start.cget("bg")), ("조종 시작", "#15803d"))
         stop.invoke()
         tag = reset.bindtags()[0]
         self.assertEqual(tag, "SafetyStopShortcut")
