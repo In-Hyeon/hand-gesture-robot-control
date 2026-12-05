@@ -48,7 +48,7 @@ class SafetyROS:
     def _reset(self, request, response):
         response.success = self.gate.reset()
         response.message = ("READY; a new activation is required" if response.success else
-                            "RESET refused: require STOPPED, valid input and fresh feedback, and confirmed halt")
+                            "RESET refused: require STOPPED, healthy hand input, fresh joint feedback and confirmed halt")
         self.publish_status()
         return response
 

@@ -100,13 +100,16 @@ class SafetyGate:
 
     request_halt dispatches the backend's stop/cancel and raises or returns
     False on dispatch failure. halt_confirmed is true only once that backend
-    is ready for another motion session.
+    is ready for another motion session. hand_input_ready queries the existing
+    controller's hand watchdog; it must check sample age even while stopped.
     """
 
-    def __init__(self, config, request_halt, halt_confirmed, *, clock=time.monotonic):
+    def __init__(self, config, request_halt, halt_confirmed, *,
+                 hand_input_ready=None, clock=time.monotonic):
         self.config = config
         self._request_halt = request_halt
         self._halt_confirmed = halt_confirmed
+        self._hand_input_ready = hand_input_ready
         self._clock = clock
         self.state = State.READY
         self.fault = None
@@ -116,12 +119,15 @@ class SafetyGate:
         self._stamp = None
         self._feedback_deadline = None
         self._input_valid = True
+        self._needs_hand_recovery = False
 
     @property
     def feedback_ready(self):
         return self._feedback_deadline is not None and self._clock() <= self._feedback_deadline
 
     def stop(self, reason="OPERATOR_STOP", detail=""):
+        if reason == "HAND_INPUT_TIMEOUT":
+            self._needs_hand_recovery = True
         if self.state is not State.STOPPED:
             self.state = State.STOPPED
             self.fault = StopEvent(reason, detail, self._clock())
@@ -137,7 +143,7 @@ class SafetyGate:
         return self.halt_sent
 
     def activate(self):
-        if self.state is not State.READY or not self.feedback_ready:
+        if self.state is not State.READY or not self._hand_link_ok() or not self.feedback_ready:
             return False
         self.state = State.RUNNING
         return True
@@ -152,14 +158,29 @@ class SafetyGate:
         except Exception as exc:
             self.halt_error = str(exc) or type(exc).__name__
             return False
+        if not self._hand_link_ok() or not self.feedback_ready:
+            return False
         self.state = State.READY
         self.fault = None
         self.halt_sent = False
         self.halt_error = None
+        self._needs_hand_recovery = False
         return True
 
+    def _hand_link_ok(self):
+        if self._hand_input_ready is None:
+            return not self._needs_hand_recovery
+        try:
+            return bool(self._hand_input_ready())
+        except Exception:
+            return False
+
     def poll(self):
-        if self.state is State.RUNNING and not self.feedback_ready:
+        if self.state is not State.RUNNING:
+            return
+        if not self._hand_link_ok():
+            self.stop("HAND_INPUT_TIMEOUT")
+        elif not self.feedback_ready:
             self.stop("JOINT_FEEDBACK_TIMEOUT")
 
     def _reject_feedback(self, reason, detail=""):
@@ -169,6 +190,7 @@ class SafetyGate:
 
     def observe_feedback(self, positions: Mapping[str, float], *, stamp, source_now):
         """Use a source-clock timestamp and a local monotonic expiry deadline."""
+        received_at = self._clock()
         self.poll()  # A delayed arrival cannot clear a gap that already occurred.
         timeout = self.config.feedback_timeout
         if not _finite(stamp) or not _finite(source_now) or stamp <= 0:
@@ -178,13 +200,17 @@ class SafetyGate:
             return self._reject_feedback("STALE_JOINT_FEEDBACK")
         if self._stamp is not None and self._stamp > source_now + 0.05:
             return self._reject_feedback("JOINT_CLOCK_RESET")
-        if set(positions) != set(self.config.joints):
+        try:
+            feedback = dict(positions)
+        except (TypeError, ValueError):
+            return self._reject_feedback("INVALID_JOINT_FEEDBACK", "Malformed joint positions")
+        if set(feedback) != set(self.config.joints):
             return self._reject_feedback("INVALID_JOINT_FEEDBACK", "Unexpected joint names")
 
         advances = self._stamp is None or stamp > self._stamp
         compare = advances and self._stamp is not None and self.feedback_ready
         for name, limit in self.config.joints.items():
-            angle = positions[name]
+            angle = feedback[name]
             if not _finite(angle):
                 return self._reject_feedback("INVALID_JOINT_FEEDBACK", name)
             if limit.lower is not None and not limit.lower <= angle <= limit.upper:
@@ -201,9 +227,12 @@ class SafetyGate:
 
         if not advances:
             return False  # Duplicate or reordered feedback does not refresh the deadline.
-        self._feedback = dict(positions)
+        deadline = received_at + timeout - max(0.0, age)
+        if self._clock() > deadline:
+            return self._reject_feedback("STALE_JOINT_FEEDBACK", "Feedback expired during validation")
+        self._feedback = feedback
         self._stamp = stamp
-        self._feedback_deadline = self._clock() + timeout - max(0.0, age)
+        self._feedback_deadline = deadline
         return True
 
     def check_input(self, coordinates: Sequence[float] | None):
@@ -251,6 +280,9 @@ class SafetyGate:
                     if not is_velocity and limit.lower is not None and not limit.lower <= value <= limit.upper:
                         self.stop("COMMAND_JOINT_LIMIT", name)
                         return False
+        self.poll()  # Validation can consume the remainder of a feedback deadline.
+        if self.state is not State.RUNNING:
+            return False
         try:
             send(checked)
         except Exception as exc:

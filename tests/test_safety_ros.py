@@ -14,6 +14,9 @@ except ModuleNotFoundError:
 if rclpy is not None:
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
+    from rclpy.qos import QoSProfile
+    from rclpy.time import Time
+    from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import JointState
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
@@ -24,9 +27,10 @@ if rclpy is not None:
 @unittest.skipUnless(rclpy is not None, "ROS 2 must be sourced")
 class SafetyROSTest(unittest.TestCase):
     def setUp(self):
-        rclpy.init(args=["--ros-args", "-p", "generate_feedback:=false"])
+        rclpy.init(args=["--ros-args", "-p", "generate_feedback:=false", "-p", "use_sim_time:=true"])
         self.addCleanup(rclpy.try_shutdown)
-        self.controller = MockSafetyController()
+        self.hand_ready = True
+        self.controller = MockSafetyController(hand_input_ready=lambda: self.hand_ready)
         self.addCleanup(self.controller.destroy_node)
         self.probe = Node("safety_test_probe")
         self.addCleanup(self.probe.destroy_node)
@@ -42,12 +46,15 @@ class SafetyROSTest(unittest.TestCase):
                                        lambda msg: self.status.append(json.loads(msg.data)), 10)
         self.joints = self.probe.create_publisher(JointState, "/safety_mock/joint_states", 10)
         self.motion = self.probe.create_publisher(JointState, "/safety_mock/command", 10)
+        self.clock = self.probe.create_publisher(Clock, "/clock", QoSProfile(depth=1))
         self.activate = self.probe.create_client(Trigger, "/safety_mock/activate")
         self.stop = self.probe.create_client(Trigger, "/robot_safety/stop")
         self.reset = self.probe.create_client(Trigger, "/robot_safety/reset")
         self.wait(lambda: self.joints.get_subscription_count() and self.motion.get_subscription_count()
+                  and self.clock.get_subscription_count() >= 2
                   and self.controller.output.get_subscription_count()
                   and all(client.service_is_ready() for client in (self.activate, self.stop, self.reset)))
+        self.set_clock(10_000_000_000)
 
     def wait(self, predicate, timeout=2.0):
         deadline = time.monotonic() + timeout
@@ -60,7 +67,14 @@ class SafetyROSTest(unittest.TestCase):
         self.wait(future.done)
         return future.result().success
 
+    def set_clock(self, nanoseconds):
+        self.ros_now = nanoseconds
+        self.clock.publish(Clock(clock=Time(nanoseconds=nanoseconds).to_msg()))
+        self.wait(lambda: all(node.get_clock().now().nanoseconds == nanoseconds
+                              for node in (self.probe, self.controller)))
+
     def feed(self, angle=0.0):
+        self.set_clock(self.ros_now + 20_000_000)
         message = JointState()
         message.header.stamp = self.probe.get_clock().now().to_msg()
         message.name = list(NAMES)
@@ -68,11 +82,13 @@ class SafetyROSTest(unittest.TestCase):
         self.joints.publish(message)
         self.executor.spin_once(timeout_sec=0.02)
 
-    def command(self, stamp=None):
+    def command(self, stamp=None, velocity=0.1):
+        if stamp is None:
+            self.set_clock(self.ros_now + 1_000_000)
         message = JointState()
         message.header.stamp = stamp or self.probe.get_clock().now().to_msg()
         message.name = list(NAMES)
-        message.velocity = [0.1, 0.1]
+        message.velocity = [velocity] * len(NAMES)
         self.motion.publish(message)
 
     def test_stop_latency_and_new_activation_required(self):
@@ -100,7 +116,7 @@ class SafetyROSTest(unittest.TestCase):
             self.wait(lambda: self.status and self.status[-1]["state"] == "READY")
             self.assertEqual(len(self.output), stopped_count)
             self.assertTrue(self.call(self.activate))
-            self.command(before_activation)  # A delayed pre-activation command must not move.
+            self.command(before_activation, velocity=0.2)  # Delayed pre-activation command.
             self.call(self.reset)  # Service round-trip to spin the controller.
             self.assertEqual(len(self.output), stopped_count)
         self.assertTrue(all(ms >= 0.0 for ms in latencies))
@@ -125,6 +141,56 @@ class SafetyROSTest(unittest.TestCase):
         self.wait(lambda: len(self.output) == 2)
         self.wait(lambda: self.status[-1]["fault"] is not None)
         self.assertEqual(self.status[-1]["fault"]["reason"], "JOINT_FEEDBACK_TIMEOUT")
+
+    def test_clock_rewind_latches_until_recovery_and_blocks_old_epoch_commands(self):
+        self.feed()
+        self.wait(lambda: self.controller.gate.feedback_ready)
+        self.assertTrue(self.call(self.activate))
+        self.command()
+        self.wait(lambda: len(self.output) == 1)
+        old_stamp = self.probe.get_clock().now().to_msg()
+        self.set_clock(5_000_000_000)
+        self.feed()
+        self.wait(lambda: self.status and self.status[-1]["fault"] is not None)
+        self.assertEqual(self.status[-1]["fault"]["reason"], "JOINT_CLOCK_RESET")
+        self.wait(lambda: len(self.output) == 2)
+        self.assertEqual(self.output[-1]["event"], "HALT")
+        self.assertFalse(self.call(self.reset))
+        self.feed()
+        self.wait(lambda: self.controller.gate.feedback_ready)
+        self.assertTrue(self.call(self.reset))
+        self.assertEqual(self.controller.gate.state.value, "READY")
+        self.assertTrue(self.call(self.activate))
+        self.command(old_stamp, velocity=0.2)
+        self.command()
+        self.wait(lambda: len(self.output) > 2)
+        self.call(self.reset)  # A RESET in RUNNING is refused; pump queued callbacks.
+        self.assertEqual([event["event"] for event in self.output], ["MOVE", "HALT", "MOVE"])
+        self.assertEqual(self.output[-1]["velocities"], dict.fromkeys(NAMES, 0.1))
+
+    def test_reset_service_requires_hand_watchdog_recovery(self):
+        self.feed()
+        self.wait(lambda: self.controller.gate.feedback_ready)
+        self.assertTrue(self.call(self.activate))
+        self.command()
+        self.wait(lambda: len(self.output) == 1)
+        self.hand_ready = False
+        self.wait(lambda: self.status and self.status[-1]["fault"] is not None)
+        self.assertEqual(self.status[-1]["fault"]["reason"], "HAND_INPUT_TIMEOUT")
+        self.wait(lambda: len(self.output) == 2)
+        self.assertEqual(self.output[-1]["event"], "HALT")
+        self.feed()  # Arm feedback remains valid while the hand link is down.
+        self.assertFalse(self.call(self.reset))
+        self.assertFalse(self.call(self.activate))
+        self.hand_ready = True
+        self.assertTrue(self.call(self.reset))
+        self.assertEqual(self.controller.gate.state.value, "READY")
+        self.command(velocity=0.2)  # Queued while still READY.
+        self.assertTrue(self.call(self.activate))
+        self.command()
+        self.wait(lambda: len(self.output) > 2)
+        self.assertEqual([event["event"] for event in self.output], ["MOVE", "HALT", "MOVE"])
+        self.assertEqual(self.output[-1]["velocities"], dict.fromkeys(NAMES, 0.1))
 
 
 if __name__ == "__main__":

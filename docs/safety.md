@@ -14,12 +14,12 @@
 
 - 실제 로봇은 팀 IK에 이미 전달된 전개된 `robot_description`(URDF)을 `SafetyConfig.from_file()`에 넘긴다. 설정 파일은 제어할 관절 이름, 피드백 만료 시간, 급변 판정 허용 오차와 선택적인 속도 상한을 지정한다. 대상 관절의 위치·속도 한계는 URDF가 기준이며 설정값은 속도 상한을 낮출 수 있다. 샘플 모델과 `config/safety_mock.json`의 값은 모의 제어기 전용이다.
 - 완전한 관절 피드백의 최신성과 실제 관절 위치 범위를 확인한다. 같은 관절의 연속 피드백에서 `|Δ각도| > 최대 속도 × Δ시간 + 허용 오차`이면 `JOINT_JUMP`로 정지한다. `continuous` 관절은 ±π 래핑을 보정한다. 중복·역순 메시지는 피드백 만료 시간을 갱신하지 않는다. 샘플 기본 만료 시간은 0.5초다.
-- IK에서 사용할 좌표와 발행할 관절 위치·속도의 유한값을 확인한다. 여러 점이 들어 있는 궤적은 모든 점을 검사한다. 위치 범위나 속도 상한을 초과한 명령은 발행을 차단하고 정지시킨다. 비정상 입력으로 정지했다면 유효한 새 입력 표본이 들어온 뒤 RESET할 수 있다.
+- IK에서 사용할 좌표와 발행할 관절 위치·속도의 유한값을 확인한다. 여러 점이 들어 있는 궤적은 모든 점을 검사한다. 실제 발행 직전에도 입력과 관절 피드백의 최신성 및 동작 상태를 재확인한다. 비정상 입력으로 정지했다면 유효한 새 입력 표본이 들어온 뒤 RESET할 수 있다.
 - ROS 상태 토픽은 `/robot_safety/status`(`std_msgs/msg/String`의 JSON)이다. 상태, 최초 정지 사유·관련 관절, 단조 시계 기준 감지 시각, 관절 피드백 유효 여부와 정지 발행 결과를 제공한다. ROS 로그에도 최초 정지 사유가 남는다.
 
 ## 기존 IK 노드 연결 예제
 
-기존 IK 노드에 아래 컴포넌트를 붙인다. `request_backend_halt`, `backend_halt_confirmed`, `send_checked_points`는 팀 제어기에 맞추는 연결 메서드다. 아래 코드는 연결 위치의 예시다.
+기존 IK 노드에 아래 컴포넌트를 붙인다. `request_backend_halt`, `backend_halt_confirmed`, `hand_watchdog_is_fresh`, `send_checked_points`는 팀 제어기에 맞추는 연결 메서드다. 아래 코드는 연결 위치의 예시다.
 
 ```python
 from hand_teleop.safety import JointCommand, SafetyConfig, SafetyGate
@@ -29,6 +29,7 @@ from hand_teleop.safety_ros import SafetyROS
 limits = SafetyConfig.from_file(robot_description, safety_config_path)
 self.safety_gate = SafetyGate(
     limits, self.request_backend_halt, self.backend_halt_confirmed,
+    hand_input_ready=self.hand_watchdog_is_fresh,
 )
 self.safety_ros = SafetyROS(self, self.safety_gate)
 
@@ -53,6 +54,7 @@ if valid_to_move and mode in (HandState.MODE_MOVE, HandState.MODE_HEIGHT):
 - 모든 안전 서비스·피드백·이동 발행 콜백을 같은 직렬 실행 경로에 둔다. ROS에서는 단일 스레드 executor 또는 동일한 `MutuallyExclusiveCallbackGroup`을 사용한다. `submit()`의 콜백은 전달받은 검증 값으로 실제 명령을 구성하고, 다른 경로에서 이동을 발행하지 않는다. STOP 콜백은 실행 중인 긴 IK 콜백을 선점할 수 없으므로 실제 IK 연결 뒤 부하를 걸어 정지 요청 지연을 다시 측정한다.
 - 속도 스트리밍은 해당 제어기가 정의한 0속도·정지 명령을 발행한다. 궤적 액션은 진행 중인 goal을 취소하고, STOP 전에 전송되어 뒤늦게 승인된 goal도 취소한다. 취소 응답만으로 RESET을 허용하기 전에 종료·유지 상태를 확인한다. 원본의 [`ActionSlot`](https://github.com/j0300526-cmyk/p_silmu/blob/c82375b15f62c4354bb4b29a125eb8e985dd4e0b/src/omx_project/omx_teleop/omx_teleop/action_slot.py)은 이 비동기 순서의 참고 구현이다.
 - RESET 전에 남아 있던 `MOVE`를 활성화 이벤트로 사용하지 않는다. 명시적 활성화가 성공한 이후의 입력만 이동 계산에 사용한다. 입력이 끊겼던 경우에도 기존 조작부의 새 활성화 조건과 기준점 설정을 적용한다. 안전 모듈은 정상 HOLD를 고장으로 취급하지 않는다.
+- `hand_watchdog_is_fresh`에는 기존 0.2초 통신 감시의 현재 결과를 연결한다. 제어기가 정지해 있어도 최근에 유효한 손 메시지가 도착했는지 조회할 수 있어야 한다. HOLD/IDLE이라도 메시지 스트림이 정상이라면 통신은 유효하다. 콜백을 연결하지 않은 상태에서 `HAND_INPUT_TIMEOUT`으로 정지하면 RESET은 거부된다.
 
 ## STOP 패널과 모의 실행
 
@@ -86,6 +88,6 @@ ros2 service call /robot_safety/reset std_srvs/srv/Trigger '{}'
 
 `python3 -B -m unittest discover -s tests -v`로 단위 테스트를 실행한다. Jazzy 환경을 불러오고 위와 같이 ROS 도메인을 분리한 상태에서 같은 명령을 실행하면 ROS 모의 통합 테스트를 포함한다. 정지 지연은 동일 호스트에서 STOP 서비스 요청 직전부터 모의 제어기의 0속도 발행 직전까지 단조 시계로 재고, 20회 중앙값·95백분위·최댓값을 출력한다. 이 값은 실제 팔의 정지 시간이나 거리가 아니다. 실제 하드웨어는 검증 대상에 포함되지 않았다. 소프트웨어 STOP과 물리적 비상정지는 별도의 안전 수단이다.
 
-Ubuntu 24.04 / ROS 2 Jazzy에서 테스트 15개를 통과했다. 같은 호스트의 모의 제어기에서 측정한 STOP 20회의 중앙값은 0.323ms, 95백분위는 0.580ms, 최댓값은 0.633ms였다.
+Ubuntu 24.04 / ROS 2 Jazzy에서 테스트 20개를 서로 다른 ROS 도메인으로 3회 반복해 통과했다. ROS 테스트는 `/clock`을 제어해 시계 역행 시 정지, 복구 전 RESET 거부, 이전 시각의 명령 차단을 검증한다. 정지 지연과 관절 피드백 만료는 이 테스트에서도 단조 시계로 측정한다.
 
 `p_silmu` 커밋 `c82375b`의 입력 유효성·타임아웃·정지 잠금과 차동 IK의 유한값·관절 경계 검사, 액션 취소 테스트를 참고했다. 본 모듈에서 ROS 연동 경계와 상태 전이는 팀 인터페이스에 맞춰 구성했다. [원본 코드 및 테스트](https://github.com/j0300526-cmyk/p_silmu/tree/c82375b15f62c4354bb4b29a125eb8e985dd4e0b)

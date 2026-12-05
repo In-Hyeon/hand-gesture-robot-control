@@ -20,7 +20,7 @@ NAMES = ("joint1", "joint2")
 
 
 class MockSafetyController(Node):
-    def __init__(self):
+    def __init__(self, *, hand_input_ready=None):
         super().__init__("safety_mock")
         self.output = self.create_publisher(String, "~/output", 10)
         self.halted = True
@@ -29,7 +29,8 @@ class MockSafetyController(Node):
             (ROOT / "tests/fixtures/mock_arm.urdf").read_text(encoding="utf-8"),
             ROOT / "config/safety_mock.json",
         )
-        self.gate = SafetyGate(config, self.halt, lambda: self.halted)
+        self.gate = SafetyGate(config, self.halt, lambda: self.halted,
+                               hand_input_ready=hand_input_ready)
         self.safety = SafetyROS(self, self.gate)
         self.create_service(Trigger, "~/activate", self.activate)
         self.create_subscription(JointState, "~/command", self.command, 10)
@@ -63,6 +64,8 @@ class MockSafetyController(Node):
 
     def command(self, message):
         stamp = Time.from_msg(message.header.stamp).nanoseconds
+        if not 0 < stamp <= self.get_clock().now().nanoseconds:
+            return
         if self.gate.check_input(message.velocity) and stamp > self.activated_at:
             velocities = dict(zip(message.name, message.velocity))
             if len(message.name) != len(message.velocity) or len(velocities) != len(message.name):
