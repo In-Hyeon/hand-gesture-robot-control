@@ -1,0 +1,267 @@
+import math
+import unittest
+
+from hand_to_robot.core.generator import (CommandGenerator, GenParams, HandInput, MODE_HEIGHT,
+                                          MODE_HOLD, MODE_IDLE, MODE_MOVE)
+from hand_to_robot.core.kinematics import ArmModel, ik
+from hand_to_robot.core.scenario import PERIOD, demo_hand
+
+DT = 1.0 / 30.0
+CX, CY = 0.5, 0.375
+
+
+def hand(x=CX, y=CY, mode=MODE_MOVE, grip=0, detected=True, t=0.0):
+    return HandInput(detected, x, y, mode, grip, t)
+
+
+def run(gen, h_fn, t0, n):
+    """n 틱 실행. h_fn(i) -> HandInput (rx_time 은 현재 시각으로 채움)"""
+    cmd, t = None, t0
+    for i in range(n):
+        t = t0 + i * DT
+        h = h_fn(i)
+        h.rx_time = t
+        cmd = gen.update(h, t)
+    return cmd, t + DT
+
+
+def fast(**kw):
+    base = dict(require_joint_state=False, max_speed=10.0, max_joint_speed=100.0)
+    base.update(kw)
+    return GenParams(**base)
+
+
+def engaged_gen(**kw):
+    """MOVE 로 조작을 시작해 기준점이 잡힌 생성기"""
+    g = CommandGenerator(fast(**kw))
+    run(g, lambda i: hand(mode=MODE_IDLE), 0, 3)
+    run(g, lambda i: hand(mode=MODE_HOLD), 0.1, 1)      # 활성화 직후 한 프레임 HOLD
+    run(g, lambda i: hand(), 0.14, 3)                   # MOVE 진입 (기준점 = CX, CY)
+    return g
+
+
+class KinematicsTest(unittest.TestCase):
+    def test_roundtrip(self):
+        m = ArmModel()
+        n = 0
+        for x in (0.12, 0.18, 0.24, 0.30):
+            for y in (-0.15, 0.0, 0.15):
+                for z in (0.05, 0.12, 0.20, 0.28):
+                    res = ik((x, y, z), m)
+                    if res.clamped:
+                        continue
+                    n += 1
+                    for a, b in zip(res.reached, (x, y, z)):
+                        self.assertAlmostEqual(a, b, places=6)
+        self.assertGreater(n, 20)
+
+    def test_unreachable_is_clamped_and_finite(self):
+        res = ik((1.0, 0.0, 0.5), ArmModel())
+        self.assertTrue(res.clamped)
+        self.assertTrue(all(math.isfinite(v) for v in res.joints))
+
+
+class TeamRuleTest(unittest.TestCase):
+    def test_timeout_default_is_0_2s(self):
+        self.assertEqual(GenParams().timeout_s, 0.2)
+
+    def test_stale_after_0_2s_holds(self):
+        g = engaged_gen()
+        h = hand(x=0.6)
+        h.rx_time = 1.0
+        self.assertNotEqual(g.update(h, 1.15).state, 'TIMEOUT')   # 0.15초: 아직 정상
+        self.assertEqual(g.update(h, 1.25).state, 'TIMEOUT')      # 0.25초: 인식부 고장
+        cmd = g.update(None, 1.30)                                # 메시지가 한 번도 없어도
+        self.assertTrue(cmd.hold)
+
+    def test_after_timeout_recovery_relatches(self):
+        g = engaged_gen()
+        moved, t = run(g, lambda i: hand(x=0.4), 1.0, 5)
+        stale = hand(x=0.4)
+        stale.rx_time = t - 1.0
+        self.assertEqual(g.update(stale, t).state, 'TIMEOUT')
+        back, _ = run(g, lambda i: hand(x=0.1, y=0.7), t + DT, 1)  # 복구 첫 메시지가 MOVE, 위치는 전혀 다름
+        for a, b in zip(moved.target, back.target):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_no_confidence_field_is_used(self):
+        self.assertFalse(hasattr(HandInput(True, 0, 0, 1, 0, 0), 'confidence'))
+
+    def test_idle_and_hold_hold_position_and_keep_publishing(self):
+        g = CommandGenerator(fast())
+        idle, _ = run(g, lambda i: hand(mode=MODE_IDLE, x=0.5 + 0.01 * i), 0, 10)
+        self.assertEqual((idle.state, idle.hold), ('IDLE', True))
+        for a, b in zip(idle.target, g.p.home_xyz):
+            self.assertAlmostEqual(a, b, places=9)
+        self.assertEqual(len(idle.joints), 5)                      # 30Hz 발행용 값이 계속 채워진다
+        hold, _ = run(g, lambda i: hand(mode=MODE_HOLD), 1.0, 5)
+        self.assertEqual((hold.state, hold.hold), ('HOLD', True))
+
+    def test_hand_not_detected_does_not_use_xy(self):
+        g = engaged_gen()
+        cmd, _ = run(g, lambda i: hand(x=0.9, y=0.1, detected=False), 1.0, 5)   # mode 가 MOVE 여도
+        self.assertEqual(cmd.state, 'HOLD')
+        for a, b in zip(cmd.target, g.p.home_xyz):
+            self.assertAlmostEqual(a, b, places=9)
+
+
+class MappingTest(unittest.TestCase):
+    def test_user_right_is_image_left_and_maps_to_robot_minus_y(self):
+        g = engaged_gen()
+        cmd, _ = run(g, lambda i: hand(x=CX - 0.1), 1.0, 5)       # 사용자 오른쪽으로 이동 = x 감소
+        self.assertEqual(cmd.state, 'TRACKING')
+        self.assertAlmostEqual(cmd.target[1] - g.p.home_xyz[1], -0.05, places=4)
+        self.assertAlmostEqual(cmd.target[0], g.p.home_xyz[0], places=4)
+        self.assertAlmostEqual(cmd.target[2], g.p.home_xyz[2], places=4)
+
+    def test_mirror_x_false(self):
+        g = engaged_gen(mirror_x=False)
+        cmd, _ = run(g, lambda i: hand(x=CX - 0.1), 1.0, 5)
+        self.assertAlmostEqual(cmd.target[1] - g.p.home_xyz[1], 0.05, places=4)
+
+    def test_screen_up_moves_forward(self):
+        g = engaged_gen()
+        cmd, _ = run(g, lambda i: hand(y=CY - 0.1), 1.0, 5)
+        self.assertAlmostEqual(cmd.target[0] - g.p.home_xyz[0], 0.05, places=4)
+
+    def test_height_mode_uses_y_only(self):
+        g = engaged_gen()
+        run(g, lambda i: hand(mode=MODE_HEIGHT), 1.0, 2)           # MOVE -> HEIGHT: 기준점 재설정
+        cmd, _ = run(g, lambda i: hand(mode=MODE_HEIGHT, x=0.9, y=CY - 0.1), 1.1, 5)   # x 는 크게 바뀌어도 무시
+        self.assertAlmostEqual(cmd.target[2] - g.p.home_xyz[2], 0.04, places=4)
+        self.assertAlmostEqual(cmd.target[0], g.p.home_xyz[0], places=4)
+        self.assertAlmostEqual(cmd.target[1], g.p.home_xyz[1], places=4)
+
+    def test_move_height_switch_relatches(self):
+        g = engaged_gen()
+        before, t = run(g, lambda i: hand(x=0.45), 1.0, 5)
+        after, _ = run(g, lambda i: hand(x=0.45, y=0.1, mode=MODE_HEIGHT), t, 1)
+        for a, b in zip(before.target, after.target):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_idle_to_move_relatches(self):
+        g = engaged_gen()
+        before, t = run(g, lambda i: hand(x=0.45), 1.0, 5)
+        run(g, lambda i: hand(mode=MODE_IDLE, x=0.9), t, 3)
+        after, _ = run(g, lambda i: hand(x=0.1, y=0.6), t + 0.2, 1)   # 전혀 다른 위치에서 MOVE
+        for a, b in zip(before.target, after.target):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_hold_to_move_relatches_after_short_dropout(self):
+        # 팀 규칙: 짧은 끊김(hand_detected=false + HOLD) 뒤 MOVE 로 돌아오면 기준점을 다시 잡는다
+        g = engaged_gen()
+        before, t = run(g, lambda i: hand(x=0.45), 1.0, 5)
+        run(g, lambda i: hand(mode=MODE_HOLD, detected=False, x=0.45), t, 3)
+        after, _ = run(g, lambda i: hand(x=0.52, y=0.4), t + 0.1, 1)   # 필터 초기화로 위치가 달라짐
+        self.assertEqual(after.state, 'TRACKING')
+        for a, b in zip(before.target, after.target):
+            self.assertAlmostEqual(a, b, places=6)
+        more, _ = run(g, lambda i: hand(x=0.52 - 0.1, y=0.4), t + 0.2, 5)  # 이후엔 새 기준점에서 상대 이동
+        self.assertAlmostEqual(more.target[1] - before.target[1], -0.05, places=4)
+
+    def test_rate_limit(self):
+        g = CommandGenerator(GenParams(require_joint_state=False, max_speed=0.10, max_joint_speed=100.0))
+        _, t = run(g, lambda i: hand(mode=MODE_HOLD), 0, 2)
+        _, t = run(g, lambda i: hand(), t, 2)
+        prev = g.target
+        for i in range(30):
+            h = hand(x=0.9, y=0.1)
+            h.rx_time = t
+            cmd = g.update(h, t)
+            self.assertLessEqual(math.dist(cmd.target, prev), 0.10 * DT + 1e-6)
+            prev, t = cmd.target, t + DT
+
+    def test_workspace_clamp(self):
+        g = engaged_gen()
+        cmd, _ = run(g, lambda i: hand(x=0.0, y=0.0), 1.0, 10)
+        for v, lo, hi in zip(cmd.target, g.p.ws_min, g.p.ws_max):
+            self.assertGreaterEqual(v, lo - 1e-6)
+            self.assertLessEqual(v, hi + 1e-6)
+
+    def test_joint_rate_limit(self):
+        g = CommandGenerator(GenParams(require_joint_state=False, max_speed=10.0, max_joint_speed=1.0))
+        _, t = run(g, lambda i: hand(mode=MODE_HOLD), 0, 2)
+        _, t = run(g, lambda i: hand(), t, 2)
+        prev = list(g.joints)
+        for i in range(20):
+            h = hand(x=0.9, y=0.1)
+            h.rx_time = t
+            cmd = g.update(h, t)
+            for a, b in zip(prev, cmd.joints):
+                self.assertLessEqual(abs(a - b), 1.0 * DT + 1e-9)
+            prev, t = list(cmd.joints), t + DT
+
+
+class GripperTest(unittest.TestCase):
+    def test_gripper_follows_message_in_any_mode(self):
+        g = CommandGenerator(fast())
+        cmd, _ = run(g, lambda i: hand(mode=MODE_HOLD, grip=1), 0, 3)    # 그리퍼 전환 중 HOLD
+        self.assertEqual(cmd.state, 'HOLD')
+        self.assertEqual(cmd.gripper, 1.0)
+        cmd, _ = run(g, lambda i: hand(mode=MODE_IDLE, grip=0), 1.0, 3)
+        self.assertEqual(cmd.gripper, 0.0)
+
+    def test_gripper_lock_freezes_position_then_no_jump(self):
+        g = engaged_gen(gripper_lock_s=0.6)
+        pre, t = run(g, lambda i: hand(x=0.45), 1.0, 5)
+        for i in range(10):                                            # 잠금 0.33초: 손이 크게 움직여도 고정
+            h = hand(x=0.45 - 0.02 * i, grip=1)
+            h.rx_time = t
+            cmd = g.update(h, t)
+            self.assertEqual(cmd.state, 'GRIPPER_LOCK')
+            self.assertEqual(cmd.gripper, 1.0)
+            for a, b in zip(pre.target, cmd.target):
+                self.assertAlmostEqual(a, b, places=6)
+            t += DT
+        post, _ = run(g, lambda i: hand(x=0.1, grip=1), t + 0.5, 3)   # 잠금 해제 후에도 점프 없음
+        self.assertEqual(post.state, 'TRACKING')
+        for a, b in zip(pre.target, post.target):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_lock_time_is_a_parameter(self):
+        g = engaged_gen(gripper_lock_s=0.0)
+        run(g, lambda i: hand(x=0.45), 1.0, 3)
+        cmd, _ = run(g, lambda i: hand(x=0.45, grip=1), 1.2, 1)
+        self.assertEqual(cmd.state, 'TRACKING')
+
+
+class MiscTest(unittest.TestCase):
+    def test_waits_for_joint_state_when_required(self):
+        g = CommandGenerator(GenParams(require_joint_state=True))
+        cmd = g.update(hand(), 0.0)
+        self.assertEqual(cmd.state, 'WAIT_JOINT_STATE')
+        self.assertTrue(cmd.hold)
+        cmd = g.update(hand(), 0.1, ee_xyz=(0.2, 0.0, 0.15))
+        self.assertNotEqual(cmd.state, 'WAIT_JOINT_STATE')
+
+    def test_unknown_mode_is_treated_as_hold(self):
+        g = CommandGenerator(fast())
+        cmd, _ = run(g, lambda i: hand(mode=9), 0, 3)
+        self.assertEqual((cmd.state, cmd.hold), ('HOLD', True))
+
+
+class ScenarioTest(unittest.TestCase):
+    def test_full_demo_is_safe_and_covers_states(self):
+        p = GenParams(require_joint_state=False)
+        g = CommandGenerator(p)
+        seen, prev, t, last, last_rx = set(), None, 0.0, None, 0.0
+        while t < 2 * PERIOD:
+            s = demo_hand(t)
+            if s is not None:
+                last = s
+                last_rx = t
+            h = None if last is None else HandInput(last[0], last[1], last[2], last[3], last[4], last_rx)
+            cmd = g.update(h, t)
+            seen.add(cmd.state)
+            self.assertTrue(all(math.isfinite(q) for q in cmd.joints))
+            for q, lo, hi in zip(cmd.target, p.ws_min, p.ws_max):
+                self.assertGreaterEqual(q, lo - 1e-6)
+                self.assertLessEqual(q, hi + 1e-6)
+            if prev is not None:
+                self.assertLessEqual(math.dist(cmd.target, prev), p.max_speed * DT + 1e-6)
+            prev, t = cmd.target, t + DT
+        self.assertTrue({'IDLE', 'HOLD', 'TRACKING', 'GRIPPER_LOCK', 'TIMEOUT'} <= seen, seen)
+
+
+if __name__ == '__main__':
+    unittest.main()
