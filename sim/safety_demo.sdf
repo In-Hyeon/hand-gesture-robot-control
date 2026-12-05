@@ -1,0 +1,88 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <world name="safety_demo">
+    <physics name="demo" type="ignored">
+      <max_step_size>0.002</max_step_size>
+      <real_time_factor>1</real_time_factor>
+    </physics>
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <scene>
+      <ambient>0.55 0.55 0.55 1</ambient>
+      <background>0.88 0.91 0.94 1</background>
+    </scene>
+    <light name="sun" type="directional">
+      <cast_shadows>true</cast_shadows>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <direction>-0.5 0.4 -1</direction>
+    </light>
+    <model name="floor">
+      <static>true</static>
+      <link name="ground">
+        <visual name="surface">
+          <geometry><plane><normal>0 0 1</normal><size>8 8</size></plane></geometry>
+          <material><ambient>0.45 0.49 0.53 1</ambient><diffuse>0.45 0.49 0.53 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="safety_demo_arm">
+      <link name="base">
+        <pose>0 0 0.22 0 0 0</pose>
+        <inertial><mass>2</mass><inertia><ixx>0.08</ixx><iyy>0.08</iyy><izz>0.05</izz></inertia></inertial>
+        <visual name="pedestal">
+          <geometry><cylinder><radius>0.135</radius><length>0.44</length></cylinder></geometry>
+          <material><ambient>0.19 0.25 0.31 1</ambient><diffuse>0.19 0.25 0.31 1</diffuse></material>
+        </visual>
+      </link>
+      <link name="upper_arm">
+        <pose>0.21 0 0.47 0 0 0</pose>
+        <gravity>false</gravity>
+        <inertial><mass>0.7</mass><inertia><ixx>0.001</ixx><iyy>0.012</iyy><izz>0.012</izz></inertia></inertial>
+        <visual name="arm">
+          <geometry><box><size>0.42 0.095 0.095</size></box></geometry>
+          <material><ambient>0.08 0.49 0.78 1</ambient><diffuse>0.08 0.49 0.78 1</diffuse></material>
+        </visual>
+      </link>
+      <link name="forearm">
+        <pose>0.60 0 0.47 0 0 0</pose>
+        <gravity>false</gravity>
+        <inertial><mass>0.5</mass><inertia><ixx>0.001</ixx><iyy>0.008</iyy><izz>0.008</izz></inertia></inertial>
+        <visual name="arm">
+          <geometry><box><size>0.36 0.075 0.075</size></box></geometry>
+          <material><ambient>0.02 0.66 0.49 1</ambient><diffuse>0.02 0.66 0.49 1</diffuse></material>
+        </visual>
+        <visual name="end_effector">
+          <pose>0.19 0 0 0 0 0</pose>
+          <geometry><sphere><radius>0.063</radius></sphere></geometry>
+          <material><ambient>0.94 0.46 0.09 1</ambient><diffuse>0.94 0.46 0.09 1</diffuse></material>
+        </visual>
+      </link>
+      <joint name="anchor" type="fixed">
+        <parent>world</parent><child>base</child>
+      </joint>
+      <joint name="joint1" type="revolute">
+        <parent>base</parent><child>upper_arm</child>
+        <pose relative_to="__model__">0 0 0.47 0 0 0</pose>
+        <axis><xyz>0 0 1</xyz><limit><lower>-1</lower><upper>1</upper><velocity>1</velocity><effort>5</effort></limit></axis>
+      </joint>
+      <joint name="joint2" type="revolute">
+        <parent>upper_arm</parent><child>forearm</child>
+        <pose relative_to="__model__">0.42 0 0.47 0 0 0</pose>
+        <axis><xyz>0 1 0</xyz><limit><velocity>1</velocity><effort>5</effort></limit></axis>
+      </joint>
+      <plugin filename="gz-sim-joint-controller-system" name="gz::sim::systems::JointController">
+        <joint_name>joint1</joint_name>
+        <topic>/safety_sim/joint1/cmd_vel</topic>
+      </plugin>
+      <plugin filename="gz-sim-joint-controller-system" name="gz::sim::systems::JointController">
+        <joint_name>joint2</joint_name>
+        <topic>/safety_sim/joint2/cmd_vel</topic>
+      </plugin>
+      <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher">
+        <joint_name>joint1</joint_name>
+        <joint_name>joint2</joint_name>
+      </plugin>
+    </model>
+  </world>
+</sdf>

@@ -6,10 +6,12 @@ import time
 
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy._rclpy_pybind11 import RCLError
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Float64, String
 from std_srvs.srv import Trigger
 
 from hand_teleop.safety import JointCommand, SafetyConfig, SafetyGate
@@ -31,17 +33,21 @@ class MockSafetyController(Node):
         self.hand_deadline = 0
         self.hand_stamp = 0
         self.hand_anchor = None
+        self.sim_stationary = False
         self.input_source = self.declare_parameter(
             "input_source", "joint_command", ParameterDescriptor(read_only=True)).value
         if self.input_source not in ("joint_command", "hand_state"):
             raise ValueError("input_source must be joint_command or hand_state")
+        gazebo = self.declare_parameter("gazebo", False, ParameterDescriptor(read_only=True)).value
+        self.sim_output = {name: self.create_publisher(
+            Float64, f"/safety_sim/{name}/cmd_vel", 10) for name in NAMES} if gazebo else {}
         if self.input_source == "hand_state":
             hand_input_ready = self.hand_stream_ready
         config = SafetyConfig.from_file(
             (ROOT / "tests/fixtures/mock_arm.urdf").read_text(encoding="utf-8"),
             ROOT / "config/safety_mock.json",
         )
-        self.gate = SafetyGate(config, self.halt, lambda: self.halted,
+        self.gate = SafetyGate(config, self.halt, self.halt_confirmed,
                                hand_input_ready=hand_input_ready)
         self.safety = SafetyROS(self, self.gate)
         self.create_service(Trigger, "~/activate", self.activate)
@@ -51,8 +57,11 @@ class MockSafetyController(Node):
             self.create_subscription(HandState, "/hand/state", self.hand_state, 1)
         else:
             self.create_subscription(JointState, "~/command", self.command, 10)
-        self.create_subscription(JointState, "~/joint_states", self.safety.observe_joint_state, 10)
-        if self.declare_parameter("generate_feedback", True).value:
+        self.create_subscription(JointState, "~/joint_states", self.observe_joint_state, 10)
+        generate_feedback = self.declare_parameter("generate_feedback", not gazebo).value
+        if gazebo and generate_feedback:
+            raise ValueError("Gazebo mode requires actual simulator joint feedback")
+        if generate_feedback:
             self.create_timer(1.0 / 30.0, self.mock_feedback)
 
     def mock_feedback(self):
@@ -63,6 +72,8 @@ class MockSafetyController(Node):
         self.safety.observe_joint_state(message)
 
     def emit(self, event, velocities):
+        for name, publisher in self.sim_output.items():
+            publisher.publish(Float64(data=velocities[name]))
         self.output.publish(String(data=json.dumps({
             "event": event, "velocities": velocities, "monotonic_ns": time.monotonic_ns(),
         })))
@@ -70,7 +81,16 @@ class MockSafetyController(Node):
     def halt(self):
         self.hand_anchor = None
         self.halted = True
+        self.sim_stationary = False
         self.emit("HALT", dict.fromkeys(NAMES, 0.0))
+
+    def observe_joint_state(self, message):
+        if self.safety.observe_joint_state(message) and self.sim_output:
+            velocities = dict(zip(message.name, message.velocity))
+            self.sim_stationary = all(abs(velocities.get(name, float("inf"))) < 0.01 for name in NAMES)
+
+    def halt_confirmed(self):
+        return self.halted and (not self.sim_output or self.sim_stationary)
 
     def activate(self, request, response):
         response.success = self.gate.activate()
@@ -154,8 +174,11 @@ def main():
     node = MockSafetyController()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except RCLError:
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

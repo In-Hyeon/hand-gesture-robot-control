@@ -101,6 +101,39 @@ python3 -m tools.mock_safety_controller --ros-args -p input_source:=hand_state
 
 모의 제어기는 `HOLD → MOVE/HEIGHT`에서 손 기준점을 새로 잡는다. 손 좌표를 두 모의 관절의 작은 속도 변화로 표시하므로 실제 IK나 로봇 컨트롤러에는 연결되지 않는다. RESET 이후에도 모의 활성화 서비스를 다시 호출하기 전까지 이동은 차단된다. 단절 시험 뒤에는 손 상태 스트림을 먼저 복구해야 RESET이 성공한다.
 
+### Windows 웹캠으로 Gazebo 팔 조작
+
+Ubuntu 24.04에서 Jazzy용 Gazebo Harmonic과 ROS 브리지를 준비한다. 처음 실행할 때는 위의 `colcon build`로 `hand_teleop_msgs`도 빌드한다. 아래 명령은 모두 팀 저장소 루트에서 실행한다.
+
+```bash
+sudo apt-get install ros-jazzy-ros-gz-sim ros-jazzy-ros-gz-bridge
+bash tools/run_gazebo_safety_demo.sh
+```
+
+PowerShell에서 Windows Python으로 다음 명령을 실행한다. Windows Python은 `cv2`를 사용하며, WSL은 Jazzy용 `.venv-ros`와 `models/hand_landmarker.task`를 사용한다. 인식 환경이 다른 폴더에 있으면 `--vision-root <폴더>`를 지정한다. 영상은 Windows와 WSL 사이의 로컬 파이프로 전달한다.
+
+```powershell
+python -m tools.windows_camera_relay
+```
+
+웹캠 창에 영상이 안정적으로 들어오면 별도의 Ubuntu 터미널에서 모의 제어기를 활성화한다. 카메라에 한 손을 보여준 상태로 미리보기 창에서 Space를 누르고, 손을 편 상태로 옆으로 움직인다. 아래 안전 패널을 실행하면 빨간 STOP 버튼 또는 패널에 포커스가 있을 때의 Space로 정지할 수 있다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=188 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+ros2 service call /safety_mock/activate std_srvs/srv/Trigger '{}'
+python3 -m hand_teleop.safety_panel
+```
+
+STOP 뒤에는 연결을 복구하고 안전 패널에서 RESET을 누른 다음 `/safety_mock/activate`를 다시 호출한다. Gazebo가 측정한 관절 속도가 정지 기준 이내이고 관절 피드백과 손 상태 메시지가 최신일 때 RESET을 허용한다. 브리지는 Gazebo 시계와 관절 피드백을 ROS로, 안전 검사를 마친 두 관절의 속도를 Gazebo로 전송한다. 이 모델의 관절은 데모용이며 팀 IK 통합과 실물 검증은 별도로 진행한다.
+
+웹캠 없이 검증하려면 새 시뮬레이션을 `bash tools/run_gazebo_safety_demo.sh --headless`로 시작하고 같은 ROS 환경에서 아래 명령을 실행한다. 테스트는 관절 이동, HOLD, STOP 후 이동 차단, RESET과 재활성화, `/hand/state` 단절을 Gazebo 관절 피드백으로 확인한다.
+
+```bash
+python3 -B -m tools.check_gazebo_safety
+```
+
 ## 테스트와 출처
 
 `python3 -B -m unittest discover -s tests -v`로 단위 테스트를 실행한다. Jazzy 환경을 불러오고 위와 같이 ROS 도메인을 분리한 상태에서 같은 명령을 실행하면 ROS 모의 통합 테스트를 포함한다. 정지 지연은 동일 호스트에서 STOP 서비스 요청 직전부터 모의 제어기의 0속도 발행 직전까지 단조 시계로 재고, 20회 중앙값·95백분위·최댓값을 출력한다. 이 값은 실제 팔의 정지 시간이나 거리가 아니다. 실제 하드웨어는 검증 대상에 포함되지 않았다. 소프트웨어 STOP과 물리적 비상정지는 별도의 안전 수단이다.
