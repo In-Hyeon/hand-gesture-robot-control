@@ -30,7 +30,7 @@ FAULT_LABELS = {
 
 def build_panel(window, stop, reset, status, feedback, start=None):
     window.title("가제보 안전 제어" if start is not None else "로봇 안전 제어")
-    state = tk.Label(window, textvariable=status, padx=18, pady=12, wraplength=320)
+    state = tk.Label(window, textvariable=status, height=3, padx=18, pady=12, wraplength=320)
     state.pack(fill="x")
     stop_button = tk.Button(window, text="정지 [스페이스바]", command=stop,
                             bg="#b91c1c", activebackground="#991b1b",
@@ -45,7 +45,7 @@ def build_panel(window, stop, reset, status, feedback, start=None):
                                  fg="white", activeforeground="white", padx=24, pady=14)
         start_button.pack(fill="x", padx=14, pady=(0, 10))
         buttons.append(start_button)
-    result = tk.Label(window, textvariable=feedback, wraplength=320, padx=18, pady=8)
+    result = tk.Label(window, textvariable=feedback, height=3, wraplength=320, padx=18, pady=8)
     result.pack(fill="x")
 
     def space(event):
@@ -58,6 +58,10 @@ def build_panel(window, stop, reset, status, feedback, start=None):
     window.bind_class(tag, "<KeyRelease-space>", lambda event: "break")
     for widget in (window, state, *buttons, result):
         widget.bindtags((tag, *widget.bindtags()))
+
+    window.update_idletasks()
+    window.geometry(f"360x{window.winfo_reqheight()}")
+    window.resizable(False, False)
 
 
 def main():
