@@ -18,8 +18,9 @@ class CameraPipeClosed(Exception):
 
 
 class PipeCapture:
-    def __init__(self, executor):
+    def __init__(self, executor, fps):
         self.executor = executor
+        self.fps = fps
 
     def read(self):
         packet = sys.stdin.buffer.readline()
@@ -37,7 +38,7 @@ class PipeCapture:
         return {
             cv2.CAP_PROP_FRAME_WIDTH: 640,
             cv2.CAP_PROP_FRAME_HEIGHT: 480,
-            cv2.CAP_PROP_FPS: 16,
+            cv2.CAP_PROP_FPS: self.fps,
         }.get(key, 0)
 
     def release(self):
@@ -47,6 +48,7 @@ class PipeCapture:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--fps", required=True, type=int)
     parser.add_argument("--no-preview", action="store_true")
     args = parser.parse_args()
     if not args.model.is_file():
@@ -54,10 +56,12 @@ def main():
 
     tracker.MODEL = args.model
     preview = "false" if args.no_preview else "true"
+    # Keep HOLD across short missed detections on the Windows camera relay.
     rclpy.init(args=["--ros-args", "-p", "use_sim_time:=true",
-                     "-p", "mode_when_tracking:=move", "-p", f"preview:={preview}"])
+                     "-p", "mode_when_tracking:=move", "-p", f"preview:={preview}",
+                     "-p", "grace_frames:=6", "-p", "grace_s:=0.3"])
     executor = SingleThreadedExecutor()
-    ros_node.open_camera = lambda *args: PipeCapture(executor)
+    ros_node.open_camera = lambda *_camera_settings: PipeCapture(executor, args.fps)
     node = ros_node.HandStateNode()
     executor.add_node(node)
     try:

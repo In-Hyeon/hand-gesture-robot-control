@@ -127,6 +127,8 @@ python3 -m hand_teleop.safety_panel --ros-args -p gazebo_demo:=true
 
 STOP 뒤에는 연결을 복구하고 안전 패널에서 RESET을 누른 다음 손을 보여주고 START CONTROL을 클릭한다. Gazebo가 측정한 관절 속도가 정지 기준 이내이고 관절 피드백과 손 상태 메시지가 최신일 때 RESET을 허용한다. 손이 시야에서 사라져 인식만 해제되면 손을 다시 보여주고 START CONTROL을 클릭한다. 브리지는 Gazebo 시계와 관절 피드백을 ROS로, 안전 검사를 마친 두 관절의 속도를 Gazebo로 전송한다. 이 모델의 관절은 데모용이며 팀 IK 통합과 실물 검증은 별도로 진행한다.
 
+Windows 중계는 초당 최대 24프레임을 전달한다. 인식이 잠깐 끊기면 최대 6프레임 및 0.3초 이내에서 HOLD가 유지된다. 같은 손이 직전 위치 근처에 다시 잡히면 새 기준점으로 이동을 이어간다. 손이 오래 사라지거나 조작 손의 좌우 라벨을 다시 확인할 수 없으면 START CONTROL이 다시 필요하다. `/hand/state` 메시지 자체가 끊겼을 때는 0.2초 통신 타임아웃이 적용된다.
+
 웹캠 없이 검증하려면 새 시뮬레이션을 `bash tools/run_gazebo_safety_demo.sh --headless`로 시작하고 같은 ROS 환경에서 아래 명령을 실행한다. 테스트는 관절 이동, HOLD, STOP 후 이동 차단, RESET과 재활성화, `/hand/state` 단절을 Gazebo 관절 피드백으로 확인한다.
 
 ```bash

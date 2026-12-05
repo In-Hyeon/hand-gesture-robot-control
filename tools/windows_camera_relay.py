@@ -11,6 +11,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RELAY_FPS = 24
 
 
 def wsl_path(path):
@@ -51,7 +52,7 @@ def main():
     team_path = wsl_path(ROOT)
     vision_path = wsl_path(vision)
     child_args = [f"{vision_path}/.venv-ros/bin/python", "-B", "-u", "-m", "tools.stdin_hand_camera",
-                  "--model", f"{vision_path}/models/hand_landmarker.task"]
+                  "--model", f"{vision_path}/models/hand_landmarker.task", "--fps", str(RELAY_FPS)]
     if args.no_preview:
         child_args.append("--no-preview")
     boot = (f"source /opt/ros/jazzy/setup.bash && source {shlex.quote(team_path + '/install/setup.bash')}"
@@ -75,7 +76,7 @@ def main():
                         raise OSError("Could not encode webcam frame")
                     child.stdin.write(base64.b64encode(jpeg) + b"\n")
                     child.stdin.flush()
-                    time.sleep(max(0.0, 1 / 16 - (time.monotonic() - start)))
+                    time.sleep(max(0.0, 1 / RELAY_FPS - (time.monotonic() - start)))
             except (KeyboardInterrupt, BrokenPipeError):
                 pass
             finally:
