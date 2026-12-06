@@ -3,13 +3,17 @@
     python tools/compare_filters.py --still data/still.csv --move data/move.csv --fine data/fine5.csv
     python tools/compare_filters.py ... --mm-per-unit 600   # 절대 떨림을 mm로도 보고 (배율 정해지면)
 
-지표 (CLAUDE.md 5절)
-    정지 떨림 감소율  still: 1초 창마다 2D 표준편차 → 평균. 1 - 필터/원본. 목표 70% 이상
+지표 (2026-12-02 재정의)
+    빠른 떨림 감소율  still: 앞뒤 0.25초 이동평균을 뺀 나머지(≈2Hz 이상)의 RMS. 1 - 필터/원본. 목표 70% 이상
     필터 추가 지연    move: 원본과 필터 출력을 1ms 격자로 보간, 상호상관이 최대인 시간차. 목표 50ms 이내
     5mm 반영률       fine: 손을 멈춘 구간(hold)을 찾아 연속 hold 사이 이동량을 원본·필터로 비교. 목표 90% 이상
-세 지표 모두 비율·시간이라 mm 배율 없이 계산된다. 배율은 절대 떨림 보고에만 쓴다.
+    이동 중 추종 오차  move: 원본 대비 필터 출력의 2D RMS 오차. 목표 없음(보고). 지연만큼 시간을 맞춘 오차도 같이
+                     (전체 = 늦어서 생긴 오차 + 모양이 뭉개져서 생긴 오차, 지연 보정 = 뒤쪽만)
+    정지 떨림 감소율  still: 1초 창마다 2D 표준편차 → 평균. 참고값(이전 지표). 떨림 에너지 대부분이 1Hz 미만의
+                     실제 손 흔들림이라(11/26 실측) 지연 없이 줄일 수 없어 목표에서 뺐다
+비율·시간 지표는 mm 배율 없이 계산된다. 배율(--mm-per-unit)은 절대 떨림·추종 오차를 mm로 보고할 때만 쓴다.
 
-선정 규칙: 지연 ≤ 50ms 이고 반영률 ≥ 90% 인 조합 중 떨림 감소율이 가장 큰 것.
+선정 규칙: 지연 ≤ 50ms 이고 반영률 ≥ 90% 인 조합 중 빠른 떨림 감소율이 가장 큰 것. 추종 오차는 표에 보고.
 
 결과: <out>/all.csv (전체 조합), <out>/summary.md (필터별 최적값 표), <out>/*.png (원본 vs 선정 필터)
 """
@@ -24,7 +28,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from hand_teleop.filters import make_filter  # noqa: E402
 
-LAT_MAX_MS, REFLECT_MIN, STILL_MIN = 50.0, 0.90, 0.70
+LAT_MAX_MS, REFLECT_MIN, HF_MIN = 50.0, 0.90, 0.70
 
 GRID = {
     "none": [{}],
@@ -36,8 +40,11 @@ GRID = {
 
 
 # ---------------------------------------------------------------- 입출력
-def load(path: Path):
-    """capture.py CSV → t(초), det(bool), x, y (손이 없으면 nan)."""
+def load(path: Path, max_jump: float = 0.1):
+    """capture.py CSV → t(초), det(bool), x, y (손이 없으면 nan).
+    직전 프레임에서 max_jump(정규화, 노드 기본값과 같음)보다 튄 프레임은 손이 없는 것으로 본다. 노드는 그 프레임을
+    IDLE로 내고 필터를 초기화하므로(조작이 끊김), 비교도 거기서 구간을 나눈다. 안 하면 검출 오류 한 프레임
+    (move.csv 37번, 234px)이 추종 오차 RMS를 좌우한다."""
     t, det, x, y = [], [], [], []
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
@@ -46,7 +53,16 @@ def load(path: Path):
             det.append(d)
             x.append(float(row["x"]) if d else np.nan)
             y.append(float(row["y"]) if d else np.nan)
-    return np.array(t), np.array(det), np.array(x), np.array(y)
+    t, det, x, y = np.array(t), np.array(det), np.array(x), np.array(y)
+    step = np.hypot(np.diff(x), np.diff(y))
+    jump = np.concatenate([[False], det[1:] & det[:-1] & (step > max_jump)])
+    det = det & ~jump
+    x[jump], y[jump] = np.nan, np.nan
+    load.jumps[str(path)] = int(jump.sum())
+    return t, det, x, y
+
+
+load.jumps = {}
 
 
 def spans(det, min_len=1):
@@ -139,6 +155,25 @@ def latency_ms(t, det, x, y, fx, fy, max_ms=300, warmup=0.5):
     return float(lags[np.argmax(num)]) if weight else np.nan
 
 
+def tracking_error(t, det, x, y, fx, fy, lag_ms=0.0, warmup=0.5):
+    """이동 중 추종 오차: 원본 대비 필터 출력의 2D RMS(정규화 단위). 각 연속 구간의 처음 warmup초는 뺀다
+    (손을 놓쳤다 잡으면 필터가 reset되어 처음 몇 프레임은 원본과 같아서 오차가 작게 나온다).
+    lag_ms > 0이면 필터 출력을 그만큼 앞당겨(t + lag 시각의 필터 값과 비교) 지연을 뺀 오차를 낸다."""
+    res = []
+    for s, e in spans(det, min_len=30):
+        tt = t[s:e]
+        keep = tt - tt[0] >= warmup
+        if lag_ms > 0:
+            keep &= tt + lag_ms / 1000 <= tt[-1]
+            gx = np.interp(tt + lag_ms / 1000, tt, fx[s:e])
+            gy = np.interp(tt + lag_ms / 1000, tt, fy[s:e])
+        else:
+            gx, gy = fx[s:e], fy[s:e]
+        res.append(((gx - x[s:e]) ** 2 + (gy - y[s:e]) ** 2)[keep])
+    res = [r for r in res if len(r)]
+    return float(np.sqrt(np.concatenate(res).mean())) if res else np.nan
+
+
 def holds(t, det, x, y, speed_th=0.0125, min_hold=0.5, half=0.17):
     """미세 이동 녹화에서 손을 멈춘 구간 찾기. 원본을 ±half초 평균으로 다듬고,
     ±half초 앞뒤 위치 차이로 속도를 구해 speed_th(정규화 단위/초, 640px에서 8px/s) 미만이 min_hold초 이상이면 hold."""
@@ -201,7 +236,7 @@ def main():
     still, move, fine = load(args.still), load(args.move), load(args.fine)
     for name, (t, det, _, _) in (("still", still), ("move", move), ("fine", fine)):
         print(f"{name}: {len(t)} frames, {t[-1] - t[0]:.1f}s, hand {det.mean():.0%}, "
-              f"{(len(t) - 1) / (t[-1] - t[0]):.1f} FPS")
+              f"{(len(t) - 1) / (t[-1] - t[0]):.1f} FPS, 튐 {load.jumps[str(getattr(args, name))]}프레임 제외")
 
     raw_jit = jitter(*still)
     raw_hf = jitter_hf(*still)
@@ -227,28 +262,37 @@ def main():
             hf = jitter_hf(still[0], still[1], sfx, sfy)
             mfx, mfy = apply(name, params, *move)
             lat = latency_ms(*move, mfx, mfy)
+            trk = tracking_error(*move, mfx, mfy)
+            trk_lag = tracking_error(*move, mfx, mfy, lag_ms=lat)
             ffx, ffy = apply(name, params, *fine)
             refl, _ = reflection(*fine, ffx, ffy, hold_list, min_step)
-            red = 1 - jit / raw_jit
+            hf_red = 1 - hf / raw_hf
             ok = lat <= LAT_MAX_MS and refl >= REFLECT_MIN
-            rows.append({"filter": name, "params": params, "reduction": red, "jitter_px": jit * px,
-                         "hf_reduction": 1 - hf / raw_hf,
-                         "latency_ms": lat, "reflection": refl, "pass": ok and red >= STILL_MIN, "eligible": ok})
+            rows.append({"filter": name, "params": params, "reduction": 1 - jit / raw_jit, "jitter_px": jit * px,
+                         "hf_reduction": hf_red, "latency_ms": lat, "reflection": refl,
+                         "track_px": trk * px, "track_lag_px": trk_lag * px,
+                         "pass": ok and hf_red >= HF_MIN, "eligible": ok})
         print(f"  {name}: {len(grid)}개 조합 완료")
 
     with open(args.out / "all.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["filter", "params", "reduction", "jitter_px", "hf_reduction", "latency_ms", "reflection",
-                    "eligible", "meets_all"])
+        w.writerow(["filter", "params", "hf_reduction", "latency_ms", "reflection", "track_px", "track_lag_px",
+                    "reduction", "jitter_px", "eligible", "meets_all"])
         for r in rows:
-            w.writerow([r["filter"], r["params"], f"{r['reduction']:.3f}", f"{r['jitter_px']:.3f}", f"{r['hf_reduction']:.3f}",
-                        f"{r['latency_ms']:.0f}", f"{r['reflection']:.3f}", r["eligible"], r["pass"]])
+            w.writerow([r["filter"], r["params"], f"{r['hf_reduction']:.3f}", f"{r['latency_ms']:.0f}",
+                        f"{r['reflection']:.3f}", f"{r['track_px']:.3f}", f"{r['track_lag_px']:.3f}",
+                        f"{r['reduction']:.3f}", f"{r['jitter_px']:.3f}", r["eligible"], r["pass"]])
+
+    mm = args.mm_per_unit / px if args.mm_per_unit else None  # px → mm
+
+    def trk(v):
+        return f"{v:.2f}" + (f" ({v * mm:.2f}mm)" if mm else "")
 
     def fmt(r):
         p = ", ".join(f"{k}={v}" for k, v in r["params"].items()) or "-"
-        mark = "✅" if r["pass"] else ("⚠️ 떨림 감소 부족" if r["eligible"] else "❌")
-        return (f"| {r['filter']} | {p} | {r['reduction']:.0%} | {r['jitter_px']:.2f} | {r['hf_reduction']:.0%} | "
-                f"{r['latency_ms']:.0f} | {r['reflection']:.0%} | {mark} |")
+        mark = "✅" if r["pass"] else ("⚠️ 빠른 떨림 감소 부족" if r["eligible"] else "❌")
+        return (f"| {r['filter']} | {p} | {r['hf_reduction']:.0%} | {r['latency_ms']:.0f} | {r['reflection']:.0%} | "
+                f"{trk(r['track_px'])} | {trk(r['track_lag_px'])} | {r['reduction']:.0%} | {mark} |")
 
     lines = [f"# 필터 비교 결과", "",
              f"입력: still `{args.still}`, move `{args.move}`, fine `{args.fine}`", "",
@@ -257,19 +301,22 @@ def main():
              + f", 빠른 떨림(≈2Hz 이상) {raw_hf * px:.3f}px",
              f"- 미세 이동 비교 {len(raw_steps)}번, 원본 이동량 평균 "
              f"{np.mean(raw_steps) * px if raw_steps else float('nan'):.1f}px",
-             f"- 조건: 지연 ≤ {LAT_MAX_MS:.0f}ms, 반영률 ≥ {REFLECT_MIN:.0%} 중 떨림 감소 최대 (목표 {STILL_MIN:.0%} 이상)", "",
+             f"- 조건: 지연 ≤ {LAT_MAX_MS:.0f}ms, 반영률 ≥ {REFLECT_MIN:.0%} 중 빠른 떨림 감소 최대 "
+             f"(목표 {HF_MIN:.0%} 이상). 추종 오차는 보고(목표 없음), 정지 떨림 감소는 참고(이전 지표)",
+             f"- 추종 오차: move 녹화에서 원본 대비 RMS(px). 지연 보정 = 필터 출력을 지연만큼 앞당겨 비교"
+             + ("" if mm else " (mm는 --mm-per-unit을 주면 표시)"), "",
              "## 필터별 최적값", "",
-             "| 필터 | 파라미터 | 떨림 감소 | 떨림(px) | 빠른 떨림 감소 | 지연(ms) | 5mm 반영 | 판정 |",
-             "|---|---|---|---|---|---|---|---|"]
+             "| 필터 | 파라미터 | 빠른 떨림 감소 | 지연(ms) | 5mm 반영 | 추종 오차(px) | 추종 오차, 지연 보정(px) | 정지 떨림 감소(참고) | 판정 |",
+             "|---|---|---|---|---|---|---|---|---|"]
     best = {}
     for name in GRID:
         cand = [r for r in rows if r["filter"] == name and r["eligible"]]
         if cand:
-            best[name] = max(cand, key=lambda r: r["reduction"])
+            best[name] = max(cand, key=lambda r: r["hf_reduction"])
             lines.append(fmt(best[name]))
         else:
-            lines.append(f"| {name} | (조건을 만족하는 조합 없음) | | | | | | ❌ |")
-    chosen = max(best.values(), key=lambda r: r["reduction"]) if best else None
+            lines.append(f"| {name} | (조건을 만족하는 조합 없음) | | | | | | | ❌ |")
+    chosen = max(best.values(), key=lambda r: r["hf_reduction"]) if best else None
     lines += ["", f"**선정:** {chosen['filter']} {chosen['params']}" if chosen else "**선정:** 조건을 만족하는 조합 없음"]
     # 최적값이 탐색 범위 끝에 걸리면 범위 밖에 더 좋은 값이 있을 수 있다
     for name, r in best.items():
@@ -278,7 +325,7 @@ def main():
             if v in (vals[0], vals[-1]) and len(vals) > 1:
                 lines.append(f"- 주의: {name} {k}={v}가 탐색 범위({vals[0]}~{vals[-1]}) 끝값이다. GRID 범위를 넓혀 다시 확인할 것")
     (args.out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n" + "\n".join(lines[8:]))
+    print("\n" + "\n".join(lines[lines.index("## 필터별 최적값"):]))
     print(f"\n저장: {args.out / 'all.csv'}, {args.out / 'summary.md'}")
 
     if chosen and not args.no_plot:
