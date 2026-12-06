@@ -4,7 +4,7 @@ ros_node.HandStateNode.step()과 같은 순서로 부른다: tracker → 튐 판
 (발행 자리) → 활성화·정지 반영. 떨림 필터·로그 집계·auto_resume은 뺐다. /hand/state에 나갈 mode·gripper를 화면에 보여 준다.
 
     python tools/gesture_preview.py --cam 1            # ZIO 웹캠
-    python tools/gesture_preview.py --cam 0 --log runs/preview.csv
+    python tools/gesture_preview.py --cam 0 --log runs/preview.csv   # 프레임 로그 + 처리 속도(runs/preview_perf.csv)
     python tools/gesture_preview.py --cam 0 --record runs/preview.mp4 --log runs/preview.csv   # 화면(판정 표시 포함) 녹화
     python tools/gesture_preview.py --cam 0 --guide --steps 3-8,11-15 --log runs/redo.csv     # 가이드 일부 단계만 다시
     python tools/gesture_preview.py --cam 0 --trials all --participant T02 --condition front_50cm         --record runs/T02_trials.mp4 --log runs/T02_trials.csv   # 평가 시행 (결과는 runs/T02_trials_trials.csv)
@@ -29,6 +29,7 @@ from hand_teleop.camera import actual_settings, open_camera  # noqa: E402
 from hand_teleop.clutch import HOLD, IDLE, OPERATE, ResumeGuard  # noqa: E402
 from hand_teleop.gesture.team_bridge import (  # noqa: E402
     GRIPPER_CLOSE, MODE_HEIGHT, MODE_HOLD, MODE_IDLE, MODE_MOVE, GestureConfig, TwoHandGestures)
+from hand_teleop.gesture.perf import TARGET_FPS, perf_stats  # noqa: E402
 from hand_teleop.gesture.trials import TrialRunner, build_plan  # noqa: E402
 from hand_teleop.tracker import HandTracker  # noqa: E402
 
@@ -203,6 +204,7 @@ class Preview:
         self.hold_once = False
         self.hand = None
         self.log = []  # 이벤트 (화면 아래에 최근 것 표시)
+        self.track_ms = self.gesture_ms = 0.0  # 이번 프레임 처리 시간 (_perf.csv)
         self.fev = set()  # 이번 프레임 이벤트: activated / lost / overlap_ok / stopped (가이드 판정용)
 
     def event(self, t, text):
@@ -221,7 +223,9 @@ class Preview:
     def step(self, frame, t):
         g_ = self.guard
         self.fev = set()
+        c0 = time.perf_counter()
         hand = self.tracker.process(frame, int(t * 1000), side=g_.side, armed=g_.armed)
+        self.track_ms = (time.perf_counter() - c0) * 1000  # 손 인식 (MediaPipe + 손 고르기)
         if g_.overlapping:
             hand = None
         self.hand = hand
@@ -253,7 +257,9 @@ class Preview:
             self.fev.add("lost")
 
         self.gestures.aspect = frame.shape[1] / frame.shape[0]
+        c0 = time.perf_counter()
         r = self.gestures.update(t, self.tracker.hands, hand, out, g_.side)
+        self.gesture_ms = (time.perf_counter() - c0) * 1000  # 제스처 판별
         # ---- 여기서 /hand/state 발행 (mode = r.mode, gripper = r.gripper) ----
         if r.activate is not None:
             ok = self.activate(r.activate)
@@ -339,13 +345,17 @@ def main():
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
     video = None
-    writer, f = None, None
+    writer, f, pw, pf = None, None, None, None
     if a.log:
         a.log = free(a.log)
         f = open(a.log, "w", newline="", encoding="utf-8")
         writer = csv.writer(f)
         writer.writerow(["t", "step", "mode", "gripper", "gesture", "confidence", "pinch", "hands", "guard",
                          "control_side"])
+        pp = free(Path(a.log).with_name(Path(a.log).stem + "_perf.csv"))
+        pf = open(pp, "w", newline="", encoding="utf-8")  # 처리 속도: FPS가 낮아 안 남긴 프레임까지 전부
+        pw = csv.writer(pf)
+        pw.writerow(["t", "fps", "track_ms", "gesture_ms", "recorded"])
     t0 = time.perf_counter()
     n, fps_t, fps = 0, t0, 0.0
     stamps = []        # 최근 프레임 시각 (기록 여부 판단용 FPS)
@@ -434,6 +444,8 @@ def main():
             if writer and rec_ok:
                 writer.writerow([f"{t:.3f}", tag or "", MODE_NAME[r.mode], r.gripper, r.gesture, f"{r.confidence:.3f}",
                                  "" if r.pinch is None else f"{r.pinch:.3f}", len(pv.tracker.hands), state, SIDE.get(pv.guard.side, "")])
+            if pw:
+                pw.writerow([f"{t:.3f}", f"{fps_now:.1f}", f"{pv.track_ms:.2f}", f"{pv.gesture_ms:.3f}", int(rec_ok)])
             n += 1
             if time.perf_counter() - fps_t >= 1.0:
                 fps, n, fps_t = n / (time.perf_counter() - fps_t), 0, time.perf_counter()
@@ -549,6 +561,15 @@ def main():
             f.close()
         if tf:
             tf.close()
+        if pf:
+            pf.close()
+            with open(pf.name, encoding="utf-8") as rf:
+                ps = perf_stats(list(csv.DictReader(rf)))
+            if ps["fps"] is not None:
+                tm, gm = ps["track_ms"], ps["gesture_ms"]
+                print(f"perf: {pf.name}  FPS {ps['fps']:.1f} (느린 5% {ps['fps_p5']:.1f}, {TARGET_FPS:.0f} 초과 "
+                      f"{ps['above'] * 100:.0f}%), 손 인식 중앙값 {tm[0]:.1f}ms·95% {tm[1]:.1f}ms, "
+                      f"제스처 판별 중앙값 {gm[0]:.2f}ms·95% {gm[1]:.2f}ms")
         if a.log and steps_out:  # 단계별 결과 (통과 = 기대 상태가 정한 시간만큼 연속, n으로 넘긴 단계는 X)
             sp = free(Path(a.log).with_name(Path(a.log).stem + "_steps.csv"))
             with open(sp, "w", newline="", encoding="utf-8") as sf:

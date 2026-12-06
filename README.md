@@ -32,7 +32,7 @@ tools/
   check_env.py             웹캠 + MediaPipe 동작과 FPS 점검
   capture.py               필터 비교 화면, 원본 좌표 CSV 녹화 (ROS 없이)
   gesture_preview.py       제스처 + 재개 보호 미리보기 (ROS 없이, 노드와 같은 순서). Windows에서도 동작
-  evaluate_trials.py       평가 시행 결과(*_trials.csv) → 활성화·정지 실패율, 그리퍼·높이 성공률, 오작동률 (참여자 평균 ± 95% CI)
+  evaluate_trials.py       평가 시행 결과(*_trials.csv) → 활성화·정지 실패율, 그리퍼·높이 성공률, 오작동률 (참여자 평균 ± 95% CI), 처리 속도(FPS·손 인식·제스처 판별 ms)
   compare_filters.py       녹화 CSV로 필터·파라미터 오프라인 비교 (떨림 감소율, 지연, 5mm 반영률)
   mp_smoothing_check.py    MediaPipe VIDEO 모드와 IMAGE 모드의 정지 떨림 비교 (내부 보정 여부 확인)
   setup_ros_jazzy.sh       ROS 2 Jazzy, rosbag2, .venv-ros, MediaPipe 모델 설치
@@ -158,7 +158,7 @@ ROS 없이 확인할 때:
 ```bash
 .venv-ros/bin/python tools/check_env.py          # 웹캠 + MediaPipe FPS
 .venv-ros/bin/python tools/capture.py            # 필터 비교 화면: 원본(빨강)과 필터 출력(초록), 1~4로 필터 전환 (q 종료)
-.venv-ros/bin/python tools/gesture_preview.py    # 제스처 미리보기: 샤카 활성화·정지, V자, pinch(--gripper fist_palm이면 주먹·손바닥) → 나갈 mode·gripper 표시 (--log로 CSV)
+.venv-ros/bin/python tools/gesture_preview.py    # 제스처 미리보기: 샤카 활성화·정지, V자, pinch(--gripper fist_palm이면 주먹·손바닥) → 나갈 mode·gripper 표시 (--log로 CSV, 옆에 처리 속도 _perf.csv)
 .venv-ros/bin/python tools/gesture_preview.py --trials all --participant T02 --condition front_50cm --log ~/recordings/T02.csv   # 평가 시행 (화면 큐에 맞춰 동작, 결과 T02_trials.csv)
 .venv-ros/bin/python tools/evaluate_trials.py ~/recordings/*_trials.csv --by-condition   # 평가 지표 표
 .venv-ros/bin/python -m hand_teleop.tracker      # tracker 자체 점검 (카메라 불필요)
