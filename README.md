@@ -26,6 +26,8 @@ hand_teleop/             인식부 Python 코드
   camera.py                웹캠 열기 (노드와 도구가 같은 설정 사용)
   clutch.py                재개 보호: 손 소실·튐 뒤에는 활성화 전까지 조작 모드를 내지 않음, 짧은 끊김 유예
   ros_node.py              인식 노드: 웹캠 → tracker → 필터 → /hand/state 발행
+  gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·gripper, 활성화·정지)
+tests/                     제스처 판별 테스트 (ROS·웹캠 불필요, python -m pytest -q tests)
 tools/
   check_env.py             웹캠 + MediaPipe 동작과 FPS 점검
   capture.py               필터 비교 화면, 원본 좌표 CSV 녹화 (ROS 없이)
@@ -85,6 +87,24 @@ models/                  MediaPipe 모델 (설치 스크립트가 받음, git �
   - `self.guard.disarm("stop gesture")`: 정지 제스처
   - 손 소실·튐·겹침 처리는 `ResumeGuard`와 `tracker` 한 곳에만 있다. 제스처 쪽에 따로 두지 않는다
 
+**제스처 판별 (`hand_teleop/gesture/`)**
+- 명령 손(조작 손이 아닌 손)의 제스처만 본다. 조작 손은 위치만 맡으므로 손모양이 바뀌어도 아무 일 없다.
+
+| 명령 손 제스처 | 대기(IDLE) | 조작 중 |
+|---|---|---|
+| 샤카 0.5초 (엄지·새끼만 펴기) | 두 손이 보일 때 **샤카가 아닌 손을 조작 손으로 활성화** | **정지** (`guard.disarm`). 0.5초 확정 전에도 `HOLD` |
+| V자 | - | 하는 동안 `HEIGHT`, 5프레임 연속 V자가 아니면(내려도) `MOVE` |
+| 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (5프레임 연속일 때만). 바뀌는 중에는 `HOLD` |
+
+- 샤카로 전환한 뒤에는 손을 풀었다가 다시 해야 다음 전환이 된다(활성화 직후 샤카를 계속 쥐고 있으면 `HOLD`, 풀면 `MOVE`).
+- `ResumeGuard`가 `HOLD`·`IDLE`이면 제스처와 상관없이 그 값이고, 그동안 `gripper`는 직전 값으로 고정된다.
+- 판별은 규칙 기반(손가락 관절 각도)이고, 랜드마크 x만 뒤집어 판별한다(규칙을 거울 영상으로 만들었기 때문). `/hand/state`의 x·y는 그대로다.
+- 그리퍼 pinch는 원준 님 저장소(p_silmu)의 `hand_features`·`DwellHysteresis`와 같은 식이다: 엄지끝~검지끝 거리 / 손목~중지 뿌리 거리가 0.22 미만이면 `CLOSE`, 0.30 초과면 `OPEN`, 그 사이는 직전 값 유지. 확정은 5프레임 연속. V자·샤카 중과 그만둔 뒤 0.7초(`pinch_settle_s`)는 그리퍼를 바꾸지 않는다.
+- 그리퍼 기본은 pinch(12/2 팀 결정 기준). 주먹/손바닥으로 바꾸려면 `-p gripper_gesture:=fist_palm` (역할표 `team_bridge.default_roles()`).
+- 재시작은 샤카 또는 `/hand/activate`("조종 시작" 버튼), Space는 정지 전용(12/5 결정).
+- 제어부: 그리퍼가 바뀌는 중·정지 후보(샤카 0.5초 전)에는 `HOLD`가 나가고, 확정되면 `HOLD → MOVE`라 기준점을 다시 잡으면 된다.
+- 테스트: `python -m pytest -q tests` (ROS·웹캠 없이 가짜 손으로 양손 시나리오)
+
 ## 설치와 실행 (Ubuntu 24.04)
 ```bash
 # 1. ROS 2 Jazzy, rosbag2, .venv-ros(rclpy + MediaPipe), 모델 설치
@@ -97,11 +117,11 @@ source install/setup.bash
 
 # 3. 인식 노드 실행 (Ctrl+C로 종료하면 평균 FPS 출력)
 .venv-ros/bin/python -m hand_teleop.ros_node
-# 제어부 연동 시험용: 활성화 후 손이 보이면 mode=MOVE로 발행 (제스처 판별이 붙기 전 임시 기능)
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move
+# 제스처 없이 제어부 연동 시험: 활성화 후 손이 보이면 mode=MOVE로 발행
+.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p gestures:=false -p mode_when_tracking:=move
 ros2 service call /hand/activate std_srvs/srv/Trigger   # 손을 보인 상태에서 활성화 (손을 놓치면 다시 호출)
 # 시뮬레이션에서 매번 활성화하기 번거로우면 (실물에서는 쓰지 않음)
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move -p auto_resume:=true
+.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p gestures:=false -p mode_when_tracking:=move -p auto_resume:=true
 
 # 4. 다른 터미널에서 확인
 ros2 topic echo /hand/state
@@ -112,7 +132,10 @@ ros2 topic echo /hand/state
 |---|---|---|
 | `cam`, `width`, `height`, `fps` | 0, 640, 480, 30 | 웹캠 번호와 요청 해상도·FPS (실제 적용값은 시작 로그에 출력) |
 | `min_confidence` | 0.5 | MediaPipe 손 검출·존재·추적 임계값. 이보다 낮으면 손 없음(`IDLE`) |
-| `mode_when_tracking` | idle | 활성화 상태에서 손이 보일 때 낼 mode (idle / move / height / hold). 제스처 판별 전 임시 |
+| `gestures` | true | 제스처 판별(양손 방식)로 mode·gripper를 정한다. false면 아래 `mode_when_tracking` 임시 동작, gripper는 항상 OPEN |
+| `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 주먹/손바닥 |
+| `pinch_close`, `pinch_open` | 0.22, 0.30 | pinch 비율(엄지끝~검지끝 / 손목~중지 뿌리)이 이보다 작으면 CLOSE, 크면 OPEN |
+| `mode_when_tracking` | idle | `gestures:=false`일 때 활성화 상태에서 손이 보이면 낼 mode (idle / move / height / hold) |
 | `overlap_frames` | 5 | 두 손 겹침 뒤 조작 손을 좌우 라벨로 확인할 연속 프레임 수. 0이면 겹치는 즉시 IDLE |
 | `overlap_s` | 1.5 | 겹침 대기 최대 시간(초). 넘으면 IDLE |
 | `auto_resume` | false | true면 손 소실·튐·겹침 뒤 화면에 손이 하나만 0.5초 보이면 자동 재개 (두 손이 보이면 어느 손인지 몰라 기다림). 정지(`x`·정지 제스처)는 활성화 전까지 유지. 시뮬레이션 시험용, 실물 금지 |
@@ -165,6 +188,5 @@ ROS 없이 확인할 때:
 |---|---|
 | 완료 | `/hand/state` 메시지 v0.1, 손 좌표 모듈, 인식 노드 (640×480에서 약 29.5 FPS, 처리 12~15 ms/프레임), 떨림 필터 3종과 교체 구조 |
 | 진행 중 | rosbag2 녹화와 필터 오프라인 비교 (정지 떨림 감소율, 교차상관 지연, 5mm 미세 이동 반영률), 파라미터 선정 |
-| 예정 | 제스처 판별(클러치·높이·그리퍼), 명령 생성 노드, Gazebo 시뮬레이션, OMX-AI 실물 연동 |
-
-인식 노드의 `mode`와 `gripper`는 제스처 판별이 붙기 전까지 임시값이다.
+| 진행 중 | 제스처 판별(양손 방식: 샤카 활성화·정지, V자 높이, pinch 그리퍼) 노드 연결, 실측 튜닝 |
+| 예정 | 명령 생성 노드, Gazebo 시뮬레이션, OMX-AI 실물 연동 |
