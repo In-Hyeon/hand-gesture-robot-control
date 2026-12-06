@@ -120,7 +120,55 @@ class OneEuro(Filter):
         self.x = self.y = self.dx = self.dy = 0.0
 
 
-FILTERS = {c.name: c for c in (Filter, MovingAverage, Deadzone, OneEuro)}
+class StateAware(OneEuro):
+    """상태 인지형 필터 (정지/이동 2상태, 2026-12-02 결정 3번). One Euro를 기본으로, 손이 멈춰 있으면
+    beta를 낮춰(beta_still) 강하게 평활하고 움직이면 높여(beta_move) 지연을 줄인다.
+
+    고정 One Euro는 beta 하나로 정지 떨림 감소와 이동 지연을 맞바꾼다(beta↓ → 떨림↓·지연↑). 상태를 나누면
+    정지에서는 떨림을, 이동에서는 지연을 따로 고를 수 있다.
+    - 상태 판정: 원본 위치가 speed_window초 동안 움직인 거리 / 시간 = 속도. speed_th 이상이면 바로 MOVE
+      (움직이기 시작할 때 늦게 따라가지 않게), speed_th 미만이 hold_s초 이어지면 STILL(이동 중 잠깐 느려질 때
+      평활이 강해져 끌려가지 않게).
+    - 전환 때 튐 없음: 두 상태가 같은 One Euro 내부 상태(출력·속도)를 이어 쓰고 cutoff 계산만 바뀐다.
+    - reset() 뒤 첫 상태는 MOVE(다시 잡은 손이 움직이는 중일 수 있으므로).
+    기본값은 12/7 비교(tools/compare_filters.py, 1명·1회 녹화)에서 모든 목표를 만족하며 지연이 가장 짧은 조합:
+    빠른 떨림 72%, 지연 12ms, 추종 오차 1.7px (고정 One Euro beta=10: 75%, 38ms, 5.1px).
+    """
+    name = "stateaware"
+    STILL, MOVE = "still", "move"
+
+    def __init__(self, min_cutoff: float = 0.5, beta_still: float = 0.0, beta_move: float = 50.0,
+                 speed_th: float = 0.0125, hold_s: float = 0.1, speed_window: float = 0.2, d_cutoff: float = 1.0):
+        if beta_still < 0 or beta_move < 0 or speed_th <= 0 or hold_s < 0 or speed_window <= 0:
+            raise ValueError("beta_still, beta_move, hold_s must be >= 0, speed_th and speed_window > 0")
+        self.beta_still, self.beta_move = beta_still, beta_move
+        self.speed_th, self.hold_s, self.speed_window = speed_th, hold_s, speed_window
+        super().__init__(min_cutoff=min_cutoff, beta=beta_move, d_cutoff=d_cutoff)
+
+    def update(self, t, x, y):
+        buf = self.raw
+        buf.append((t, x, y))
+        while len(buf) > 2 and t - buf[1][0] >= self.speed_window:
+            buf.popleft()
+        t0, x0, y0 = buf[0]
+        speed = math.hypot(x - x0, y - y0) / (t - t0) if t > t0 else 0.0
+        if speed >= self.speed_th:
+            self.state, self.slow_since = self.MOVE, None
+        else:
+            if self.slow_since is None:
+                self.slow_since = t
+            if t - self.slow_since >= self.hold_s:
+                self.state = self.STILL
+        self.beta = self.beta_still if self.state == self.STILL else self.beta_move
+        return super().update(t, x, y)
+
+    def reset(self):
+        super().reset()
+        self.raw: deque[tuple[float, float, float]] = deque()
+        self.state, self.slow_since = self.MOVE, None
+
+
+FILTERS = {c.name: c for c in (Filter, MovingAverage, Deadzone, OneEuro, StateAware)}
 
 
 def make_filter(name: str, **params) -> Filter:
@@ -147,7 +195,8 @@ if __name__ == "__main__":
 
     print(f"{'filter':10s} {'still std':>10s} {'reduction':>10s} {'lag at end':>11s}")
     for f in (make_filter("none"), make_filter("ma", window=5),
-              make_filter("deadzone", radius=0.004), make_filter("oneeuro", min_cutoff=1.0, beta=10.0)):
+              make_filter("deadzone", radius=0.004), make_filter("oneeuro", min_cutoff=1.0, beta=10.0),
+              make_filter("stateaware")):
         out = [f.update(t, x, y) for t, x, y in zip(ts, xs, ys)]
         still = [o[0] for o in out[10:30]]  # 첫 프레임 영향을 피해 정지 구간 뒤쪽만
         s = std(still)
@@ -173,6 +222,24 @@ if __name__ == "__main__":
     for i in range(1, 300):                      # 계속 같은 값이면 그 값으로 수렴
         x, y = oe.update(i / 30, 2, 2)
     assert abs(x - 2) < 1e-6 and abs(y - 2) < 1e-6
+
+    # 상태 인지형: 정지 → STILL, 움직이면 바로 MOVE, 전환 때 출력이 튀지 않음
+    sa = StateAware(speed_th=0.0125, hold_s=0.3)
+    outs, states = [], []
+    for i in range(120):                         # 2초 정지(작은 떨림) → 1초 이동 0.3/s → 1초 정지
+        t = i / 30
+        px = 0.5 if t < 2 else (0.5 + 0.3 * (t - 2) if t < 3 else 0.8)
+        outs.append(sa.update(t, px + (0.0005 if i % 2 else -0.0005), 0.4))
+        states.append(sa.state)
+    assert states[0] == "move" and states[45] == "still"       # 정지 hold_s 뒤 STILL
+    first_move = next(i for i in range(60, 120) if states[i] == "move")
+    assert first_move <= 62                                    # 움직이기 시작하고 2프레임 안에 MOVE
+    assert states[-1] == "still"                               # 다시 멈추면 STILL
+    steps = [abs(b[0] - a[0]) for a, b in zip(outs, outs[1:])]
+    assert max(steps) < 0.3 / 30 * 2                           # 출력 한 프레임 변화가 입력 속도의 2배를 넘지 않음(전환 튐 없음)
+    assert abs(outs[-1][0] - 0.8) < 0.01                       # 목표 위치까지 따라감
+    sa.reset()
+    assert sa.update(5.0, 0.1, 0.1) == (0.1, 0.1) and sa.state == "move"
 
     try:
         make_filter("kalman")
