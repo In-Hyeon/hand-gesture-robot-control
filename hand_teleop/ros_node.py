@@ -16,7 +16,7 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 - -p gestures:=false면 이전 임시 동작: 무장 중 손이 보이면 `mode_when_tracking` 값, gripper는 항상 OPEN.
 - 재개 보호 (clutch.py ResumeGuard): 시작할 때, 그리고 손을 놓치거나 위치가 튀면 무장이 풀린다.
   손이 다시 보여도 IDLE이고, 손이 보이는 상태에서 활성화해야 다시 조작 모드가 나간다(안전 규칙 "재개는 클러치 또는 버튼으로만").
-  활성화 제스처가 붙기 전까지는 서비스로 활성화한다:
+  재개는 명령 손 샤카(제스처) 또는 "조종 시작" 버튼(/hand/activate, 미리보기 a 키). Space는 정지 전용(12/6 결정):
     ros2 service call /hand/activate std_srvs/srv/Trigger
   시뮬레이션 연동 시험에서 매번 부르기 번거로우면 -p auto_resume:=true (손이 다시 보이면 바로 재개, 실물에서는 쓰지 않는다).
 - 짧은 끊김 유예: 무장 중 손을 `grace_frames`(기본 2) 프레임 이하·`grace_s`(기본 0.1)초 이하로 놓치면
@@ -30,10 +30,12 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
   hand_detected=false(→ IDLE)가 된다. 메시지의 confidence(좌우 판별 점수)는 항상 0.5 이상이라
   그 값과 비교하는 방식으로는 일시정지가 걸리지 않는다.
 
-미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). 창에서 Space = 활성화.
-    양손 방식 시험용(제스처가 붙기 전): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
+미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함).
+    창에서 a = 활성화(지금 추적 중인 손, "조종 시작" 버튼과 같음), Space·x = 정지(조작 중일 때만).
+    Space는 정지 전용이라 다시 눌러도 활성화되지 않는다(12/6 결정).
+    양손 방식 시험용(제스처를 끄고 시험할 때): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
     5초 안에 그 손(명령 손, 파랑 원)을 올려 두 손이 0.5초 보이면 조작 손으로 활성화.
-    p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로). x = 정지.
+    p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로).
     손 점검·시연용. 화면 표시에 프레임당 1~2ms가 더 든다.
 
 필터: `filter` 파라미터로 none / ma / deadzone / oneeuro 중 선택 (기본 none = 원본 좌표).
@@ -146,7 +148,7 @@ class HandStateNode(Node):
 
     def activate(self, hand) -> bool:
         """이 손을 조작 손으로 정하고 무장한다. 손이 없으면 False. 다음 프레임부터 조작 모드가 나간다.
-        - 버튼(/hand/activate, 미리보기 Space): 지금 추적 중인 손(hand_last)
+        - 버튼(/hand/activate, 미리보기 a 키): 지금 추적 중인 손(hand_last)
         - 양손 방식 제스처(제스처 판별 파트): 명령 손이 샤카를 0.5초 유지하면 다른 손(self.tracker.others 중 하나).
           step() 사이(발행 뒤)에 부른다. 정지 제스처는 self.guard.disarm("stop gesture")."""
         if hand is None:
@@ -334,7 +336,7 @@ class HandStateNode(Node):
         return True
 
     def show(self, frame, hand, msg):
-        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). Space = 활성화."""
+        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). a = 활성화, Space·x = 정지."""
         h, w = frame.shape[:2]
         armed = msg.mode != HandState.MODE_IDLE  # 조작 중(MOVE/HEIGHT/HOLD)일 때만 조작 손 색으로 표시
         gray = (160, 160, 160)
@@ -388,21 +390,22 @@ class HandStateNode(Node):
             else:
                 cv2.putText(frame, f"show both hands: {self.other_until - now:.1f}s", (10, 65),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 128, 0), 2)
-        cv2.putText(frame, "Space: activate  o/p: two-hand activate (5s)  x: stop", (10, h - 15),
+        cv2.putText(frame, "a: activate  o/p: two-hand activate (5s)  Space/x: stop", (10, h - 15),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         cv2.imshow("hand_state_node", frame)
         key = cv2.waitKey(1) & 0xFF
-        if key == ord(" "):
+        if key == ord("a"):  # "조종 시작" 버튼 대신 (/hand/activate와 같음)
             ok = self.activate(self.hand_last)
-            self.get_logger().info(f"Space: {'armed' if ok else 'no hand: show your hand first'}")
+            self.get_logger().info(f"a: {'armed' if ok else 'no hand: show your hand first'}")
         elif key in (ord("o"), ord("p")):  # 양손 방식 시험용(명령 손 샤카 대신). 5초 안에 두 손이 0.5초 보이면 활성화
             # o: 추적 중인 손(회색 실선)을 조작 손으로. p: 다른 손(회색 원)을 조작 손으로 = 제스처 흐름과 같은 경로
             self.other_until, self.two_since = time.perf_counter() + 5.0, None
             self.other_pick = "tracked" if key == ord("o") else "other"
-        elif key == ord("x"):  # 정지 제스처 대신
+        elif key in (ord(" "), ord("x")):  # 정지 전용 (12/6 결정: Space = 정지, 다시 눌러도 활성화 안 됨)
             if self.guard.armed:
-                self.guard.disarm("stop (x key)")
-                self.get_logger().info("disarmed (stop, x key): call /hand/activate to resume")
+                name = "Space" if key == ord(" ") else "x key"
+                self.guard.disarm(f"stop ({name})")
+                self.get_logger().info(f"disarmed (stop, {name}): shaka or a / /hand/activate to resume")
 
     def summary(self) -> str:
         dt = time.perf_counter() - self.t0
