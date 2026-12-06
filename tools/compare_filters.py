@@ -268,6 +268,8 @@ def main():
     px = args.width
     px_per_mm = np.mean(raw_steps) * px / 5 if raw_steps else 7.3  # fine 녹화의 5mm 이동 크기로 환산
     slow_speed = 5 * px_per_mm / px  # 5mm/s (정규화/초)
+    if np.isnan(slow_follow("none", {}, *still, slow_speed)):  # 없으면 모든 조합이 이유 없이 탈락한다
+        sys.exit("still 녹화가 너무 짧거나 4.5~8초 사이에 손이 끊겼다: 8초 이상, 손을 화면에 둔 채 다시 녹화할 것")
     print(f"\n원본 정지 떨림: {raw_jit * px:.2f}px" + (f" = {raw_jit * args.mm_per_unit:.2f}mm" if args.mm_per_unit else "")
           + f", 빠른 떨림(≈2Hz 이상): {raw_hf * px:.3f}px")
     print(f"미세 이동: hold {len(hold_list)}개, 비교한 이동 {len(raw_steps)}번, "
