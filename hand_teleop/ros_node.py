@@ -6,9 +6,14 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
     .venv-ros/bin/python -m hand_teleop.ros_node
     .venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move
 
-최소 버전(v0): 제스처 판별이 아직 없어서 mode·gripper는 임시값이다.
-- mode: 무장(armed) 상태이고 손이 보이면 `mode_when_tracking` 값, 유예 중이면 HOLD, 아니면 IDLE.
-  기본값 idle. 제어부 연동 시험에는 move로 켜면 "손 따라 움직임"을 확인할 수 있다.
+제스처 판별 (hand_teleop/gesture, 양손 방식, gestures 파라미터 기본 true):
+- 명령 손(조작 손이 아닌 손) 제스처로 mode·gripper를 정한다. 조작 손은 위치만 맡는다.
+  샤카 0.5초 = 활성화(대기 중, 두 손이 보일 때 샤카가 아닌 손이 조작 손) / 정지(조작 중),
+  V자 = HEIGHT(하는 동안), 엄지·검지 모으기(pinch) = 그리퍼 CLOSE, 벌리기 = OPEN(5프레임 연속일 때만).
+  바뀌는 중·정지 후보는 HOLD. -p gripper_gesture:=fist_palm이면 주먹 = CLOSE, 손바닥 = OPEN.
+- 손 소실·튐·겹침·유예는 아래 ResumeGuard 결과를 그대로 따른다(IDLE/HOLD면 제스처와 상관없이 그 값).
+  HOLD·IDLE 동안 gripper는 직전 값 고정.
+- -p gestures:=false면 이전 임시 동작: 무장 중 손이 보이면 `mode_when_tracking` 값, gripper는 항상 OPEN.
 - 재개 보호 (clutch.py ResumeGuard): 시작할 때, 그리고 손을 놓치거나 위치가 튀면 무장이 풀린다.
   손이 다시 보여도 IDLE이고, 손이 보이는 상태에서 활성화해야 다시 조작 모드가 나간다(안전 규칙 "재개는 클러치 또는 버튼으로만").
   활성화 제스처가 붙기 전까지는 서비스로 활성화한다:
@@ -24,7 +29,6 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 - min_confidence: MediaPipe의 손 검출·존재·추적 임계값. 이보다 낮은 손은 MediaPipe가 버려서
   hand_detected=false(→ IDLE)가 된다. 메시지의 confidence(좌우 판별 점수)는 항상 0.5 이상이라
   그 값과 비교하는 방식으로는 일시정지가 걸리지 않는다.
-- gripper: 항상 OPEN.
 
 미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). 창에서 Space = 활성화.
     양손 방식 시험용(제스처가 붙기 전): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
@@ -55,6 +59,7 @@ from hand_teleop_msgs.msg import HandState
 from hand_teleop.camera import actual_settings, open_camera
 from hand_teleop.clutch import HOLD, IDLE, OPERATE, ResumeGuard
 from hand_teleop.filters import make_filter
+from hand_teleop.gesture.team_bridge import GestureConfig, TwoHandGestures
 from hand_teleop.tracker import HandTracker
 
 MODES = {"idle": HandState.MODE_IDLE, "move": HandState.MODE_MOVE,
@@ -74,6 +79,12 @@ class HandStateNode(Node):
         if mode_name not in MODES:
             raise ValueError(f"mode_when_tracking must be one of {list(MODES)}, got {mode_name!r}")
         self.mode_tracking = MODES[mode_name]
+        self.use_gestures = p("gestures", True).value
+        gcfg = GestureConfig(gripper_gesture=p("gripper_gesture", "pinch").value,  # pinch | fist_palm
+                             pinch_close=p("pinch_close", 0.22).value,
+                             pinch_open=p("pinch_open", 0.30).value)
+        self.gestures = TwoHandGestures(aspect=self.width / self.height, cfg=gcfg)  # 실제 프레임 크기로 step()에서 갱신
+        self.gesture = None  # 이번 프레임 제스처 결과 (미리보기용)
 
         filter_name = p("filter", "none").value
         filter_params = {
@@ -265,6 +276,13 @@ class HandStateNode(Node):
         out = HOLD if state == OPERATE and self.hold_once else state  # 활성화 직후 한 프레임 HOLD (activate() 참고)
         self.hold_once = False
         msg.mode = {OPERATE: self.mode_tracking, HOLD: HandState.MODE_HOLD}.get(out, HandState.MODE_IDLE)
+        g = None
+        if self.use_gestures:
+            # 판별은 랜드마크 x만 뒤집어서 한다(team_bridge.to_mirrored). msg.x·y는 그대로
+            self.gestures.aspect = frame.shape[1] / frame.shape[0]
+            g = self.gestures.update(t, self.tracker.hands, hand, out, self.guard.side)
+            msg.mode, msg.gripper = g.mode, g.gripper
+        self.gesture = g
         if self.state == HOLD and state == OPERATE and not self.just_confirmed:
             self.grace_ok += 1
             self.get_logger().info("resumed after short dropout (grace)")
@@ -290,6 +308,14 @@ class HandStateNode(Node):
             self.just_confirmed = False
         msg.x, msg.y = self.last_x, self.last_y
         self.pub.publish(msg)
+        # 활성화·정지는 발행 뒤에 반영한다(다음 프레임부터 적용, activate() 설명 참고)
+        if g is not None and g.activate is not None:
+            ok = self.activate(g.activate)
+            side = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
+            self.get_logger().info(f"shaka 0.5s: {f'armed (two-hand), control hand {side}' if ok else 'failed'}")
+        elif g is not None and g.stop and self.guard.armed:
+            self.guard.disarm("stop gesture")
+            self.get_logger().info("disarmed (stop gesture): shaka again with two hands in view to resume")
         if self.preview:
             self.show(frame, hand, msg)
 
@@ -334,6 +360,14 @@ class HandStateNode(Node):
             status += "  hands overlapped"
         cv2.putText(frame, status, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+        if self.gesture is not None:
+            g = self.gesture
+            grip = "CLOSE" if msg.gripper == HandState.GRIPPER_CLOSE else "OPEN"
+            bar = self.gestures.clutch_progress(self.get_clock().now().nanoseconds * 1e-9)
+            cv2.putText(frame, f"command: {g.gesture} {g.confidence:.2f}  gripper={grip}"
+                        + (f"  pinch {g.pinch:.2f}" if g.pinch is not None else "")
+                        + (f"  shaka {bar:.0%}" if bar > 0 else ""), (10, 100),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
         if self.other_until is not None:
             # 명령 손 샤카 0.5초 대신: o를 누른 뒤 5초 안에 두 손이 0.5초 연속으로 보이면,
             # 나중에 올린 손(파랑)을 명령 손으로 보고 먼저 있던 추적 중인 손을 조작 손으로 정한다
