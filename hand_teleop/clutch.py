@@ -35,7 +35,8 @@ OPERATE, HOLD, IDLE = "operate", "hold", "idle"
 
 class ResumeGuard:
     def __init__(self, auto_resume: bool = False, grace_frames: int = 2, grace_s: float = 0.1,
-                 max_jump: float = 0.1, overlap_frames: int = 5, overlap_s: float = 1.5):
+                 max_jump: float = 0.1, overlap_frames: int = 5, overlap_s: float = 3.0,
+                 overlap_near: float = 0.35, edge_margin: float = 0.08):
         self.auto_resume = auto_resume
         self.grace_frames = grace_frames
         self.grace_s = grace_s
@@ -50,6 +51,10 @@ class ResumeGuard:
         # overlap_frames 프레임 연속 확인되면 재개한다. overlap_frames=0이면 겹치는 즉시 해제.
         self.overlap_frames = overlap_frames
         self.overlap_s = overlap_s
+        # 조작 손만 사라졌을 때 겹침(가려짐)으로 볼 조건: 직전 조작 손 위치가 명령 손에서 overlap_near 이내이고
+        # 화면 가장자리(edge_margin)에 있지 않을 것. 아니면 일반 손 소실(화면 밖 이탈 등, 12/6 시험 의견 ③)
+        self.overlap_near = overlap_near
+        self.edge_margin = edge_margin
         self.ov_t0: float | None = None              # 겹침 대기 시작 시각. None이면 대기 중 아님
         self.ov_ref: tuple[float, float] | None = None  # 겹치기 직전 조작 손 위치
         self.ov_other: tuple[float, float] | None = None  # 겹치기 직전 다른 손(명령 손) 위치. 모르면 None
@@ -86,6 +91,22 @@ class ResumeGuard:
             self.last, self.t_seen, self.lost_n = (cand.x, cand.y), t, 0
             self.confirmed = cand
         return HOLD
+
+    def loss_is_overlap(self, other: tuple[float, float] | None, y_max: float) -> bool:
+        """조작 손만 사라지고 다른 손은 보일 때, 겹침(가려짐)으로 기다릴지 판단한다. 아니면 일반 손 소실.
+        - 직전 조작 손 위치(last)가 명령 손 위치(other)에서 overlap_near(0.35) 이내: 교차 중 가려짐.
+          12/3 손 시험에서 조작 손을 놓친 순간 두 기준점(손목·손바닥 밑)이 x로 0.15~0.32 떨어져 있었다
+          (손바닥은 겹쳐도 기준점은 떨어져 있음).
+        - 직전 위치가 화면 가장자리(edge_margin) 안: 화면 밖으로 나간 것 → 일반 손 소실.
+          겹침으로 보면 대기 중 손이 조작 손 쪽으로 다시 들어올 때 자동 재개된다(자동 재개 금지 원칙 위반, 12/6 의견 ③).
+        y_max: 영상 높이/너비(정규화 좌표의 y 최댓값)."""
+        if self.last is None or other is None:
+            return False
+        x, y = self.last
+        m = self.edge_margin
+        if x < m or x > 1 - m or y < m or y > y_max - m:
+            return False
+        return math.hypot(x - other[0], y - other[1]) <= self.overlap_near
 
     def on_control_side(self, cand) -> bool:
         """겹침 대기 확인 조건: 조작 손 라벨이고, 겹치기 전 명령 손 자리보다 조작 손 자리에 더 가깝다."""
@@ -238,6 +259,17 @@ if __name__ == "__main__":
     g.overlap(dt, other=(0.64, 0.5))
     mid = H(2, 0.48, 0.5)
     assert [g.update((2 + i) * dt, None, relabel=mid) for i in range(8)] == [HOLD] * 8 and g.overlapping
+    # 17. 조작 손만 사라짐: 명령 손 가까이(가려짐)면 겹침 대기, 가장자리(화면 밖 이탈)·멀면 일반 손 소실 (12/6 의견 ③)
+    g = ResumeGuard()
+    g.arm(R)
+    run(g, [H(2, 0.45, 0.4)])
+    assert g.loss_is_overlap((0.70, 0.4), 0.75)                 # 0.25 떨어짐: 교차 중 가려짐
+    assert not g.loss_is_overlap((0.90, 0.4), 0.75)             # 0.45: 멀다
+    assert not g.loss_is_overlap(None, 0.75)                    # 명령 손 위치 모름
+    run(g, [H(2, 0.04, 0.4)])
+    assert not g.loss_is_overlap((0.30, 0.4), 0.75)             # 왼쪽 가장자리: 화면 밖 이탈
+    run(g, [H(2, 0.5, 0.72)])
+    assert not g.loss_is_overlap((0.6, 0.6), 0.75)              # 아래 가장자리(손 내림)
     # 15. 라벨이 반대 손이거나 원래 자리에서 멀면 확인 안 됨 → overlap_s 넘으면 해제 (여기서는 1초 = 30프레임)
     g = ResumeGuard(overlap_s=1.0)
     g.arm(R)

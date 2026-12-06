@@ -23,7 +23,7 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
   해제하지 않고 hand_detected=false + mode=HOLD로 기다린다. 조작 손이 놓친 위치에서 max_jump 이내로
   다시 잡히면 그대로 재개한다. 끄려면 -p grace_frames:=0.
 - 조작 손 고정 (양손 방식): activate(hand)로 정한 손만 위치 연속성으로 추적한다. 두 손이 겹치거나 교차해
-  구분할 수 없으면 HOLD로 `overlap_s`(1.5초)까지 기다리고, 조작 손 좌우 라벨의 손이 조작 손 쪽(겹치기 전 명령 손
+  구분할 수 없으면 HOLD로 `overlap_s`(3초)까지 기다리고, 조작 손 좌우 라벨의 손이 조작 손 쪽(겹치기 전 명령 손
   자리보다 조작 손 자리에 가까움)에서 `overlap_frames`(5) 프레임 연속 확인되면 재개, 아니면 IDLE.
   -p overlap_frames:=0이면 겹치는 즉시 IDLE. 활성화 직후 한 프레임은 HOLD(제어부 기준점 재설정).
 - min_confidence: MediaPipe의 손 검출·존재·추적 임계값. 이보다 낮은 손은 MediaPipe가 버려서
@@ -47,6 +47,7 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 import math
 import sys
 import time
+from dataclasses import replace
 
 import cv2
 import rclpy
@@ -102,7 +103,9 @@ class HandStateNode(Node):
         self.auto_resume = p("auto_resume", False).value
         self.guard = ResumeGuard(auto_resume=self.auto_resume, grace_frames=p("grace_frames", 2).value,
                                  grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump,
-                                 overlap_frames=p("overlap_frames", 5).value, overlap_s=p("overlap_s", 1.5).value)
+                                 overlap_frames=p("overlap_frames", 5).value, overlap_s=p("overlap_s", 3.0).value,
+                                 overlap_near=p("overlap_near", 0.35).value,
+                                 edge_margin=p("edge_margin", 0.08).value)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
         self.hold_once = False  # 활성화 직후 한 프레임 HOLD (제어부 기준점 재설정)
         self.one_since = None   # auto_resume: 화면에 손이 하나만 보이기 시작한 시각
@@ -151,6 +154,16 @@ class HandStateNode(Node):
           step() 사이(발행 뒤)에 부른다. 정지 제스처는 self.guard.disarm("stop gesture")."""
         if hand is None:
             return False
+        # 좌우는 이번 한 프레임 라벨이 아니라 최근 10프레임 다수결로 정한다(12/6 의견 ②)
+        label = self.tracker.stable_label(hand)
+        others = [c for c in self.tracker.hands if (c.x, c.y) != (hand.x, hand.y)]
+        if any(self.tracker.stable_label(c) == label for c in others):
+            # 조작 손과 다른 손이 같은 좌우로 잡히면 겹침 뒤 라벨 확인이 불가능하다 → 활성화하지 않는다(판단이 애매하면 정지)
+            self.get_logger().info(f"activate refused: both hands labeled {'L' if label == 1 else 'R'}, try again")
+            return False
+        if label != hand.handedness:
+            self.get_logger().info(f"activate: label this frame {hand.handedness} → recent majority {label}")
+            hand = replace(hand, handedness=label)
         self.tracker.follow(hand)
         # 튐 판정·필터를 새 조작 손 기준으로 다시 시작한다. 안 하면 다른 손을 지정했을 때
         # 직전 추적 손과의 거리를 튐으로 보고 바로 해제된다(12/3 코드 점검).
@@ -235,11 +248,14 @@ class HandStateNode(Node):
                     and (self.one_since is None or t - self.one_since < 0.5))
         prev_last = self.guard.last
         # 두 손 겹침: 위치 유예(2프레임)로는 재개하지 않는다. 그 사이 두 손이 서로를 지나가면 조작 손 자리에 온
-        # 명령 손으로 재개된다(12/3 교차 시뮬레이션). 대신 HOLD로 overlap_s(1.5초)까지 기다리며 좌우 라벨로 다시 확인한다.
+        # 명령 손으로 재개된다(12/3 교차 시뮬레이션). 대신 HOLD로 overlap_s(3초)까지 기다리며 좌우 라벨로 다시 확인한다.
         # 다른 손이 보이는데 조작 손을 놓친 경우도 같다(교차 중 MediaPipe가 조작 손을 통째로 놓침, 12/3 손 시험).
         # 손이 하나도 없는 일반 손 소실은 기존 짧은 끊김 유예.
+        # 단 직전 조작 손이 명령 손 가까이 있었고 화면 가장자리가 아닐 때만(가려짐). 화면 밖으로 나간 손은 일반 손 소실
+        # → 유예 뒤 IDLE, 재개는 다시 활성화(12/6 의견 ③: 대기 중 다시 들어온 손으로 자동 재개되던 문제)
         lost_with_other = (hand is None and not self.tracker.ambiguous and self.tracker.hands
-                           and self.guard.armed and self.guard.last is not None)
+                           and self.guard.armed and self.guard.last is not None
+                           and self.guard.loss_is_overlap(self.tracker.other_pos, frame.shape[0] / frame.shape[1]))
         if ((self.tracker.ambiguous or lost_with_other) and self.guard.last is not None
                 and not self.guard.overlapping):
             self.ov_why, self.ov_range = {}, {}
@@ -295,9 +311,9 @@ class HandStateNode(Node):
             self.grace_fail += self.state == HOLD
             why = self.guard.reason
             if "not confirmed" in why:
-                g = self.guard
-                ref = (f"before overlap control@{g.ov_ref[0]:.2f} other@{g.ov_other[0]:.2f}" if g.ov_other
-                       else f"before overlap control@{g.ov_ref[0]:.2f} other@?") if g.ov_ref else ""
+                gd = self.guard  # g는 제스처 결과라 다른 이름 (같은 이름이면 아래 활성화 처리에서 AttributeError)
+                ref = (f"before overlap control@{gd.ov_ref[0]:.2f} other@{gd.ov_other[0]:.2f}" if gd.ov_other
+                       else f"before overlap control@{gd.ov_ref[0]:.2f} other@?") if gd.ov_ref else ""
                 rng = ", ".join(f"{k} x {lo:.2f}~{hi:.2f}" for k, (lo, hi) in sorted(self.ov_range.items()))
                 lab = {1: "L", 2: "R"}
                 now = ", ".join(f"{lab.get(h.handedness, '?')}@{h.x:.2f}" for h in self.tracker.hands)
