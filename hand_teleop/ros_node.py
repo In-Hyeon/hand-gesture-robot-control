@@ -104,8 +104,9 @@ class HandStateNode(Node):
         self.guard = ResumeGuard(auto_resume=self.auto_resume, grace_frames=p("grace_frames", 2).value,
                                  grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump,
                                  overlap_frames=p("overlap_frames", 5).value, overlap_s=p("overlap_s", 3.0).value,
-                                 overlap_near=p("overlap_near", 0.35).value,
-                                 edge_margin=p("edge_margin", 0.08).value)
+                                 overlap_near=p("overlap_near", 1.0).value,
+                                 edge_margin=p("edge_margin", 0.08).value,
+                                 lost_wait_s=p("lost_wait_s", 1.2).value)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
         self.hold_once = False  # 활성화 직후 한 프레임 HOLD (제어부 기준점 재설정)
         self.one_since = None   # auto_resume: 화면에 손이 하나만 보이기 시작한 시각
@@ -261,8 +262,9 @@ class HandStateNode(Node):
             self.ov_why, self.ov_range = {}, {}
             if lost_with_other:
                 self.tracker.ambiguous_info = (f"control hand lost, {len(self.tracker.hands)} other hand(s) in view")
-            self.guard.overlap(t, other=self.tracker.other_pos)
-            wait = (f"waiting for control hand label up to {self.guard.overlap_s}s" if self.guard.overlapping
+            self.guard.overlap(t, other=self.tracker.other_pos,
+                               max_s=None if self.tracker.ambiguous else self.guard.lost_wait_s)
+            wait = (f"waiting for control hand label up to {self.guard.ov_max}s" if self.guard.overlapping
                     else "stop")
             self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): {wait}")
         relabel = None
