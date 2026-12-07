@@ -30,7 +30,7 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
   hand_detected=false(→ IDLE)가 된다. 메시지의 confidence(좌우 판별 점수)는 항상 0.5 이상이라
   그 값과 비교하는 방식으로는 일시정지가 걸리지 않는다.
 
-미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). 창에서 Space = 활성화.
+미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). a = 활성화, Space·x = 정지.
     양손 방식 시험용(제스처가 붙기 전): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
     5초 안에 그 손(명령 손, 파랑 원)을 올려 두 손이 0.5초 보이면 조작 손으로 활성화.
     p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로). x = 정지.
@@ -129,6 +129,9 @@ class HandStateNode(Node):
         self.two_since = None    # 두 손이 연속으로 보이기 시작한 시각
         self.other_pick = "tracked"  # o: 추적 중인 손을 조작 손으로, p: 다른 손(파랑)을 조작 손으로
         self.create_service(Trigger, "/hand/activate", self.on_activate)
+        if self.preview:
+            self.preview_stop_client = self.create_client(Trigger, "/robot_safety/stop")
+            self.preview_stop_future = None
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
         self.pub = self.create_publisher(HandState, "/hand/state", qos)
@@ -161,7 +164,7 @@ class HandStateNode(Node):
 
     def activate(self, hand) -> bool:
         """이 손을 조작 손으로 정하고 무장한다. 손이 없으면 False. 다음 프레임부터 조작 모드가 나간다.
-        - 버튼(/hand/activate, 미리보기 Space): 지금 추적 중인 손(hand_last)
+        - 버튼(/hand/activate, 미리보기 a): 지금 추적 중인 손(hand_last)
         - 양손 방식 제스처(제스처 판별 파트): 명령 손이 샤카를 0.5초 유지하면 다른 손(self.tracker.others 중 하나).
           step() 사이(발행 뒤)에 부른다. 정지 제스처는 self.guard.disarm("stop gesture")."""
         if hand is None:
@@ -371,7 +374,7 @@ class HandStateNode(Node):
         return True
 
     def show(self, frame, hand, msg):
-        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). Space = 활성화."""
+        """미리보기 창. a는 활성화, Space와 x는 정지."""
         h, w = frame.shape[:2]
         armed = msg.mode != HandState.MODE_IDLE  # 조작 중(MOVE/HEIGHT/HOLD)일 때만 조작 손 색으로 표시
         gray = (160, 160, 160)
@@ -436,21 +439,32 @@ class HandStateNode(Node):
             else:
                 cv2.putText(frame, f"show both hands: {self.other_until - now:.1f}s", (10, 65),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 128, 0), 2)
-        cv2.putText(frame, "Space: activate  o/p: two-hand activate (5s)  x: stop", (10, h - 15),
+        cv2.putText(frame, "a: activate  o/p: two-hand test  Space/x: stop", (10, h - 15),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         cv2.imshow("hand_state_node", frame)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord(" "):
+        self.on_preview_key(cv2.waitKey(1) & 0xFF)
+
+    def on_preview_key(self, key):
+        pending = self.preview_stop_future
+        if key == ord("a"):
+            if pending is not None and not pending.done():
+                return
             ok = self.activate(self.hand_last)
-            self.get_logger().info(f"Space: {'armed' if ok else 'no hand: show your hand first'}")
+            if ok:
+                self.publish_activation()
+            self.get_logger().info(f"a: {'armed' if ok else 'no hand: show your hand first'}")
         elif key in (ord("o"), ord("p")):  # 양손 방식 시험용(명령 손 샤카 대신). 5초 안에 두 손이 0.5초 보이면 활성화
             # o: 추적 중인 손(회색 실선)을 조작 손으로. p: 다른 손(회색 원)을 조작 손으로 = 제스처 흐름과 같은 경로
             self.other_until, self.two_since = time.perf_counter() + 5.0, None
             self.other_pick = "tracked" if key == ord("o") else "other"
-        elif key == ord("x"):  # 정지 제스처 대신
+        elif key in (ord(" "), ord("x")):
+            self.other_until = self.two_since = None
+            name = "Space" if key == ord(" ") else "x"
             if self.guard.armed:
-                self.guard.disarm("stop (x key)")
-                self.get_logger().info("disarmed (stop, x key): call /hand/activate to resume")
+                self.guard.disarm(f"stop ({name})")
+                self.get_logger().info(f"disarmed (stop, {name})")
+            if (pending is None or pending.done()) and self.preview_stop_client.service_is_ready():
+                self.preview_stop_future = self.preview_stop_client.call_async(Trigger.Request())
 
     def _speed_diag(self, t: float, hand):
         """진단: 조작 중(무장, 겹침 대기 아님) 손 속도 구간별 프레임 수와, 손을 놓친 순간 직전 속도."""

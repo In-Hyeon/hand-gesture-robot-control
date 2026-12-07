@@ -1,0 +1,70 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+try:
+    import numpy as np
+    from hand_teleop import ros_node
+    from hand_teleop.clutch import ResumeGuard
+    from hand_teleop_msgs.msg import HandState
+except ModuleNotFoundError:
+    ros_node = None
+
+
+@unittest.skipUnless(ros_node is not None, 'Requires the Jazzy vision environment')
+class PreviewKeysTest(unittest.TestCase):
+    def setUp(self):
+        self.hand = SimpleNamespace(x=0.3, y=0.4, handedness=1)
+        client = Mock()
+        client.service_is_ready.return_value = True
+        client.call_async.return_value.done.return_value = False
+        self.node = SimpleNamespace(
+            guard=ResumeGuard(), hand_last=self.hand, activate=Mock(return_value=True),
+            publish_activation=Mock(), get_logger=Mock(), other_until=None, two_since=None,
+            preview_stop_client=client, preview_stop_future=None, gesture=None,
+            tracker=SimpleNamespace(others=[]), n=20, last_overlap=-1)
+        self.node.on_preview_key = lambda key: ros_node.HandStateNode.on_preview_key(self.node, key)
+
+    def test_a_uses_the_safety_activation_event(self):
+        self.node.on_preview_key(ord('a'))
+        self.node.activate.assert_called_once_with(self.hand)
+        self.node.publish_activation.assert_called_once_with()
+        self.node.preview_stop_client.call_async.assert_not_called()
+
+    def test_space_and_x_disarm_and_request_stop(self):
+        for key in (' ', 'x'):
+            with self.subTest(key=key):
+                self.node.preview_stop_future = None
+                self.node.preview_stop_client.call_async.reset_mock()
+                self.assertTrue(self.node.guard.arm(self.hand))
+                self.node.on_preview_key(ord(key))
+                self.node.on_preview_key(ord(key))
+                self.node.on_preview_key(ord('a'))
+                self.assertFalse(self.node.guard.armed)
+                self.node.activate.assert_not_called()
+                self.node.publish_activation.assert_not_called()
+                self.node.preview_stop_client.call_async.assert_called_once()
+
+    def test_stop_cancels_pending_two_hand_preview_activation(self):
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        message = HandState(mode=HandState.MODE_IDLE)
+
+        def preview(at, key=-1):
+            with patch.object(ros_node.time, 'perf_counter', return_value=at), \
+                 patch.object(ros_node.cv2, 'imshow'), \
+                 patch.object(ros_node.cv2, 'waitKey', return_value=key):
+                ros_node.HandStateNode.show(self.node, frame.copy(), self.hand, message)
+
+        for prepare, stop in (('o', ' '), ('p', 'x')):
+            with self.subTest(prepare=prepare, stop=stop):
+                self.node.tracker.others = []
+                preview(10.0, ord(prepare))
+                self.assertIsNotNone(self.node.other_until)
+                preview(10.1, ord(stop))
+                self.assertIsNone(self.node.other_until)
+                self.assertIsNone(self.node.two_since)
+                self.node.tracker.others = [SimpleNamespace(x=0.7, y=0.4, handedness=2)]
+                preview(10.2)
+                preview(10.8)
+                self.node.activate.assert_not_called()
+                self.assertFalse(self.node.guard.armed)
