@@ -68,7 +68,7 @@ models/                  MediaPipe 모델 (설치 스크립트가 받음, git �
 - 모든 필터가 `update(t, x, y) -> (x, y)`, `reset()` 형태라서 같은 녹화 입력에 바꿔 끼워 비교할 수 있다.
 - `ma`(이동평균): 최근 N프레임 평균. `deadzone`: 반경 안의 움직임은 무시하고, 벗어나면 경계까지만 따라간다(출력이 튀지 않음). `oneeuro`: 느릴 때 강하게, 빠를 때 약하게 거른다(x, y에 같은 차단 주파수를 써서 궤적 모양 유지). `stateaware`(상태 인지형): One Euro를 기본으로, 손이 멈춰 있으면(속도 < `speed_th`가 `hold_s` 동안) 정지용 beta로 강하게, 움직이면 바로 이동용 beta로 빠르게 거른다. 두 상태가 같은 내부 상태를 이어 써서 전환 때 출력이 튀지 않는다.
 - 손을 놓치면 필터를 초기화한다. 한 프레임에 `max_jump`보다 멀리 튀면 다른 손으로 넘어간 것으로 보고 그 프레임을 `IDLE`로 낸다(제어부가 기준점을 새로 잡아 로봇이 튀지 않음).
-- 파라미터 기본값은 임시값이다. 녹화 데이터로 비교한 뒤 정한다.
+- 노드 기본값(`stateaware`, `oneeuro`)은 `tools/compare_filters.py` 비교 결과로 정했다(녹화 1회, 노트북 웹캠). 다른 조명·참여자 녹화로 다시 확인한다.
 
 **재개 보호 (`hand_teleop/clutch.py`)**
 - 노드는 시작할 때, 그리고 손을 유예보다 길게 놓치거나 위치가 튀면 "해제" 상태가 된다. 해제 상태에서는 손이 다시 보여도 `IDLE`이다(안전 규칙 "재개는 클러치 또는 버튼으로만").
@@ -148,15 +148,15 @@ ros2 topic echo /hand/state
 | `grace_s` | 0.1 | 짧은 끊김 유예 시간(초). 프레임 수와 둘 다 만족해야 유예 |
 | `preview` | false | true면 카메라 미리보기 창(거울 반전, 저장 안 함). 점검·시연용. 창에서 `a` = 지금 추적 중인 손으로 활성화("조종 시작" 버튼과 같음), Space·`x` = 정지(정지 전용, 다시 눌러도 활성화 안 됨), `o`/`p` = 양손 활성화 시험(제스처를 끄고 시험할 때: 누른 뒤 5초 안에 명령 손을 올려 두 손이 0.5초 보이면 `o`는 먼저 있던 손, `p`는 다른 손을 조작 손으로) |
 | `speed_warn` | 180 | 미리보기 속도 경고 기준(px/s, 640px 영상 기준). 조작 중 조작 손이 이보다 빠르면 "TOO FAST" 표시. 빠르면 영상이 흐려져 손을 놓치고 HOLD가 된다(12/7 측정: 200px/s 미만 놓침 0, 250px/s부터 놓침). 종료 때 속도 구간별 손 놓침 표를 출력한다 |
-| `filter` | none | none / ma / deadzone / oneeuro / stateaware. 녹화는 none(원본 좌표)으로 한다 |
+| `filter` | stateaware | none / ma / deadzone / oneeuro / stateaware. 기본은 필터 비교로 고른 상태 인지형. 원본 좌표는 `filter:=none`이나 `/hand/raw`(필터와 상관없이 항상 원본) |
 | `ma_window` | 5 | 이동평균 프레임 수 |
 | `deadzone_radius` | 0.003 | 데드존 반경 (정규화 단위) |
-| `oneeuro_min_cutoff`, `oneeuro_beta`, `oneeuro_d_cutoff` | 1.0, 10.0, 1.0 | One Euro 파라미터 |
+| `oneeuro_min_cutoff`, `oneeuro_beta`, `oneeuro_d_cutoff` | 0.005, 10.0, 1.0 | One Euro 파라미터 (필터 비교 선정값) |
 | `stateaware_min_cutoff`, `stateaware_beta_still`, `stateaware_beta_move`, `stateaware_speed_th`, `stateaware_hold_s` | 0.5, 0.0, 50.0, 0.0125, 0.1 | 상태 인지형 파라미터 (정지·이동 beta, 정지 판정 속도(정규화/초)·유지 시간(초)) |
 | `max_jump` | 0.1 | 한 프레임 최대 이동량 (정규화 단위). 넘으면 그 프레임 `IDLE` + 필터 초기화 |
 
 ```bash
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro -p oneeuro_beta:=10.0
+.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro   # 고정 One Euro로 바꿔 실행
 ```
 
 ROS 없이 확인할 때:
