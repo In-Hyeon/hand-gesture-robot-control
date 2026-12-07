@@ -1,5 +1,6 @@
 """Validate RobotCmd at the boundary that publishes JointTrajectory."""
 
+from collections import deque
 import math
 import time
 from xml.etree.ElementTree import ParseError
@@ -9,7 +10,6 @@ from builtin_interfaces.msg import Duration
 from hand_teleop_msgs.msg import HandState
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-from rclpy.time import Time
 from robot_cmd_msgs.msg import RobotCmd
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Header, String
@@ -23,6 +23,10 @@ INPUT_TIMEOUT = 0.2
 STOP_VELOCITY = 0.01
 STOP_SETTLE_NS = 50_000_000
 FUTURE_SKEW_NS = 50_000_000
+
+
+def stamp_ns(stamp):
+    return stamp.sec * 10**9 + stamp.nanosec
 
 
 class BridgeNode(Node):
@@ -48,9 +52,13 @@ class BridgeNode(Node):
 
         self.gate = None
         self.safety = None
-        self.hand_stamp = self.hand_deadline = self.command_deadline = 0
+        self.hand_stamp = self.command_stamp = 0
+        self.hand_deadline = self.command_deadline = 0
         self.activation_stamp = self.get_clock().now().nanoseconds
-        self.operator_armed = self.hand_moving = self.moving = False
+        self.last_ros_time = self.activation_stamp
+        self.move_frames = deque(maxlen=32)
+        self.moving = False
+        self.pending_move = None
         self.motion_floor = self.last_move_stamp = 0
         self.feedback = None
         self.hold_stamp = self.stationary_since = 0
@@ -86,6 +94,16 @@ class BridgeNode(Node):
         return now < self.hand_deadline and now < self.command_deadline
 
     def poll_safety(self):
+        ros_now = self.get_clock().now().nanoseconds
+        if self.last_ros_time > ros_now + FUTURE_SKEW_NS:
+            self.hand_stamp = self.command_stamp = 0
+            self.hand_deadline = self.command_deadline = 0
+            self.pending_move = self.feedback = None
+            self.move_frames.clear()
+            self.hold_stamp = self.stationary_since = 0
+            self.gate.reset_feedback_clock()
+            self.last_ros_time = ros_now
+        self.last_ros_time = max(self.last_ros_time, ros_now)
         now = time.monotonic()
         if self.gate.state is State.RUNNING and now < self.hand_deadline and now >= self.command_deadline:
             self.gate.stop('COMMAND_INPUT_TIMEOUT')
@@ -94,39 +112,49 @@ class BridgeNode(Node):
     def fresh_stamp(self, stamp, now_ns):
         return stamp > 0 and -FUTURE_SKEW_NS <= now_ns - stamp < int(INPUT_TIMEOUT * 1e9)
 
+    def deadline(self, stamp, now_ns):
+        return time.monotonic() + INPUT_TIMEOUT - max(0, now_ns - stamp) * 1e-9
+
     def on_hand(self, message):
         if self.gate is None:
             return
         self.poll_safety()
         now = self.get_clock().now().nanoseconds
-        stamp = Time.from_msg(message.header.stamp).nanoseconds
-        if self.hand_stamp > now + FUTURE_SKEW_NS:
-            self.hand_stamp = self.hand_deadline = 0
-            self.gate.stop('HAND_CLOCK_RESET')
+        stamp = stamp_ns(message.header.stamp)
         if stamp <= self.hand_stamp or not self.fresh_stamp(stamp, now):
             return
         self.hand_stamp = stamp
-        self.hand_deadline = time.monotonic() + INPUT_TIMEOUT - max(0, now - stamp) * 1e-9
         active = message.mode in (HandState.MODE_MOVE, HandState.MODE_HEIGHT)
         if (active and not message.hand_detected
                 or not active and message.mode not in (HandState.MODE_IDLE, HandState.MODE_HOLD)):
-            self.hand_moving = False
+            self.move_frames.clear()
+            self.hand_deadline = 0
             self.gate.stop('INVALID_HAND_STATE')
             return
-        self.hand_moving = active
+        if active and not all(map(math.isfinite, (message.x, message.y))):
+            self.move_frames.clear()
+            self.hand_deadline = 0
+            self.gate.stop('INVALID_INPUT', 'Nonfinite hand coordinates')
+            return
+        self.hand_deadline = self.deadline(stamp, now)
         if active:
-            self.gate.check_input((message.x, message.y))
+            self.move_frames.append(stamp)
         else:
+            self.move_frames.clear()
             self.pause(stamp)
             if message.mode == HandState.MODE_IDLE and stamp > self.activation_stamp:
-                self.operator_armed = False
+                self.activation_stamp = stamp
                 self.gate.deactivate()
+        if self.pending_move is not None and self.pending_move[0] <= stamp:
+            cmd_stamp, points = self.pending_move
+            self.pending_move = None
+            self.try_move(cmd_stamp, points)
 
     def on_activation(self, message):
         if self.gate is None:
             return
         self.poll_safety()
-        stamp = Time.from_msg(message.stamp).nanoseconds
+        stamp = stamp_ns(message.stamp)
         if (stamp <= self.activation_stamp
                 or not self.fresh_stamp(stamp, self.get_clock().now().nanoseconds)):
             return
@@ -136,36 +164,70 @@ class BridgeNode(Node):
             self.pause(stamp)
             if self.gate.state is State.RUNNING:
                 self.activation_stamp = stamp
-                self.operator_armed = True
         self.safety.publish_status()
 
     def after_reset(self):
         self.activation_stamp = self.get_clock().now().nanoseconds
         self.motion_floor = self.last_move_stamp = 0
-        self.operator_armed = False
+        self.pending_move = None
+        self.move_frames.clear()
 
     def on_cmd(self, message):
         if self.gate is None:
             return
         self.poll_safety()
-        self.command_deadline = time.monotonic() + INPUT_TIMEOUT
-        stamp = Time.from_msg(message.header.stamp).nanoseconds
+        now = self.get_clock().now().nanoseconds
+        stamp = stamp_ns(message.header.stamp)
         if message.hold:
-            self.pause(self.hand_stamp)
+            # Even a stale HOLD can stop an in-flight trajectory.
+            self.pending_move = None
+            self.pause(max(self.hand_stamp, stamp) if self.fresh_stamp(stamp, now) else self.hand_stamp)
+        if stamp <= self.command_stamp or not self.fresh_stamp(stamp, now):
             return
-        if (not self.hand_moving or stamp > self.hand_stamp
-                or not self.fresh_stamp(stamp, self.get_clock().now().nanoseconds)):
+        self.command_stamp = stamp
+        self.pending_move = None
+        if message.hold:
+            self.command_deadline = self.deadline(stamp, now)
             return
         target = message.target_xyz
-        if not self.gate.check_input((target.x, target.y, target.z)) or not self.operator_armed:
-            return
-        if stamp <= max(self.activation_stamp, self.motion_floor, self.last_move_stamp):
+        if not all(map(math.isfinite, (target.x, target.y, target.z))):
+            self.command_deadline = 0
+            self.gate.stop('INVALID_INPUT', 'Nonfinite robot target')
             return
         if len(message.joint_positions) != len(self.names):
+            self.command_deadline = 0
             self.gate.stop('INVALID_COMMAND', 'Unexpected joint position count')
             return
         positions = dict(zip(self.names, message.joint_positions))
-        if self.gate.submit([JointCommand(positions=positions)], self.publish_move):
+        points = self.gate.checked_points([JointCommand(positions=positions)])
+        if points is None:
+            self.command_deadline = 0
+            return
+        if stamp > self.hand_stamp:
+            # Different DDS topics may deliver the derived command before its hand frame.
+            self.pending_move = stamp, points
+        else:
+            self.try_move(stamp, points)
+
+    def try_move(self, stamp, points):
+        if stamp not in self.move_frames or not self.gate.feedback_ready or self.feedback is None:
+            return
+        for name, current in zip(self.names, self.feedback[1]):
+            limit = self.gate.config.joints[name]
+            target = points[0].positions[name]
+            delta = target - current
+            if limit.lower is None and abs(target) <= math.pi:
+                # Send the same short path we check at the ±π display boundary.
+                delta = math.remainder(delta, math.tau)
+                points[0].positions[name] = current + delta
+            if abs(delta) > limit.max_velocity * (self.duration_ns * 1e-9):
+                self.command_deadline = 0
+                self.gate.stop('JOINT_VELOCITY_LIMIT', name)
+                return
+        self.command_deadline = self.deadline(stamp, self.get_clock().now().nanoseconds)
+        if stamp <= max(self.activation_stamp, self.motion_floor, self.last_move_stamp):
+            return
+        if self.gate.submit(points, self.publish_move):
             self.last_move_stamp = stamp
 
     def pause(self, stamp):
@@ -184,14 +246,16 @@ class BridgeNode(Node):
         if self.gate is None:
             return
         self.poll_safety()
+        previous = self.feedback if self.gate.feedback_ready else None
         if not self.safety.observe_joint_state(message):
             return
-        stamp = Time.from_msg(message.header.stamp).nanoseconds
+        stamp = stamp_ns(message.header.stamp)
         by_name = dict(zip(message.name, message.position))
         positions = [by_name[name] for name in self.names]
-        previous = self.feedback
         self.feedback = stamp, positions
-        if previous is not None:
+        if previous is None or (stamp - previous[0]) * 1e-9 > self.gate.config.feedback_timeout:
+            self.stationary_since = 0
+        else:
             elapsed = (stamp - previous[0]) * 1e-9
             settled = elapsed > 0 and all(
                 abs(math.remainder(angle - last, math.tau)

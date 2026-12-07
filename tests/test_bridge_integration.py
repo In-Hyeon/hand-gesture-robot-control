@@ -6,24 +6,28 @@ import unittest
 
 try:
     import rclpy
+except ModuleNotFoundError:
+    rclpy = None
+
+if rclpy is not None:
     from hand_teleop_msgs.msg import HandState
     from hand_to_robot.bridge_node import BridgeNode
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.parameter import Parameter
+    from rclpy.time import Time
     from robot_cmd_msgs.msg import RobotCmd
+    from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import JointState
     from std_msgs.msg import Header
     from std_srvs.srv import Trigger
     from trajectory_msgs.msg import JointTrajectory
-except ModuleNotFoundError:
-    rclpy = None
 
 
 NAMES = ['joint1', 'joint2']
-URDF = '<robot name="test">' + ''.join(
-    f'<joint name="{name}" type="revolute"><limit lower="-1" upper="1" velocity="3"/></joint>'
-    for name in NAMES) + '</robot>'
+URDF = ('<robot name="test">'
+        '<joint name="joint1" type="revolute"><limit lower="-1" upper="1" velocity="3"/></joint>'
+        '<joint name="joint2" type="continuous"><limit velocity="3"/></joint></robot>')
 
 
 @unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')
@@ -51,6 +55,7 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.stop = self.probe.create_client(Trigger, '/robot_safety/stop')
         self.reset = self.probe.create_client(Trigger, '/robot_safety/reset')
         self.trajectories = []
+        self.positions = [0.12, -0.18]
         self.probe.create_subscription(JointTrajectory, '/arm_controller/joint_trajectory',
                                        self.trajectories.append, 10)
         self.wait_for(lambda: all(pub.get_subscription_count() for pub in
@@ -76,13 +81,13 @@ class BridgeIntegrationTest(unittest.TestCase):
     def stamp(self):
         return self.probe.get_clock().now().to_msg()
 
-    def feed(self, mode=None, *, hold=True, camera=True, commands=True, joints=True, target=0.3):
+    def feed(self, mode=None, *, hold=True, camera=True, commands=True, joints=True, target=0.22):
         if mode is None:
             mode = HandState.MODE_IDLE
         stamp = self.stamp()
         if joints:
             self.joint_pub.publish(JointState(header=Header(stamp=stamp), name=NAMES,
-                                              position=[0.12, -0.18]))
+                                              position=self.positions))
         if camera:
             self.hand_pub.publish(HandState(header=Header(stamp=stamp), mode=mode,
                                             hand_detected=mode in (HandState.MODE_MOVE, HandState.MODE_HEIGHT),
@@ -90,7 +95,7 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.spin()
         if commands:
             self.cmd_pub.publish(RobotCmd(header=Header(stamp=stamp), hold=hold,
-                                           joint_positions=[] if hold else [target, 0.1]))
+                                           joint_positions=[] if hold else [target, -0.08]))
         self.spin()
 
     def activate_and_move(self):
@@ -98,7 +103,7 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.wait_for(lambda: self.bridge.gate.state.value == 'RUNNING')
         self.feed(HandState.MODE_MOVE, hold=False)
         self.wait_for(lambda: bool(self.trajectories))
-        self.assertEqual(list(self.trajectories[-1].points[0].positions), [0.3, 0.1])
+        self.assertEqual(list(self.trajectories[-1].points[0].positions), [0.22, -0.08])
 
     def call(self, service):
         future = service.call_async(Trigger.Request())
@@ -179,3 +184,109 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.wait_for(lambda: len(self.trajectories) == 2)
         self.assertEqual(self.bridge.gate.fault.reason, 'INVALID_COMMAND')
         self.assert_hold()
+
+    def test_replayed_raw_hold_does_not_feed_command_watchdog(self):
+        self.activate_and_move()
+        repeated = RobotCmd(header=Header(stamp=self.stamp()), hold=True)
+
+        def replay():
+            self.cmd_pub.publish(repeated)
+            self.feed(HandState.MODE_HOLD, commands=False)
+
+        self.wait_for(lambda: self.bridge.gate.fault is not None, replay)
+        self.assertEqual(self.bridge.gate.fault.reason, 'COMMAND_INPUT_TIMEOUT')
+        self.assert_hold()
+
+    def test_idle_cancels_an_earlier_activation_delivered_late(self):
+        old_activation = Header(stamp=self.stamp())
+        self.feed()
+        self.activation_pub.publish(old_activation)
+        self.feed(HandState.MODE_MOVE, hold=False)
+        self.assertEqual(self.bridge.gate.state.value, 'READY')
+        self.assertFalse(self.trajectories)
+        self.activate_and_move()
+
+    def test_early_command_requires_its_own_move_frame(self):
+        self.activate_and_move()
+        for matching in (False, True):
+            stamp = self.stamp()
+            self.cmd_pub.publish(RobotCmd(header=Header(stamp=stamp), hold=False,
+                                         joint_positions=[0.16, -0.16]))
+            self.spin()
+            self.assertEqual(len(self.trajectories), 1)
+            self.hand_pub.publish(HandState(header=Header(stamp=stamp if matching else self.stamp()),
+                                            mode=HandState.MODE_MOVE, hand_detected=True))
+            self.spin()
+        self.assertEqual(len(self.trajectories), 2)
+        self.assertEqual(list(self.trajectories[-1].points[0].positions), [0.16, -0.16])
+
+    def test_excessive_requested_speed_blocks_move_and_reset_until_healthy_command(self):
+        self.activate_and_move()
+        self.feed(HandState.MODE_MOVE, hold=False, target=0.9)  # In bounds but too far in 50 ms.
+        self.assertEqual(self.bridge.gate.fault.reason, 'JOINT_VELOCITY_LIMIT')
+        self.assert_hold()
+        self.wait_for(self.bridge.halt_confirmed,
+                      lambda: self.feed(HandState.MODE_MOVE, hold=False, target=0.9))
+        self.assertFalse(self.call(self.reset))
+        self.feed(HandState.MODE_HOLD)
+        self.assertTrue(self.call(self.reset))
+        self.assertEqual(len(self.trajectories), 2)
+
+    def test_continuous_joint_crosses_pi_on_the_checked_short_path(self):
+        self.wait_for(lambda: not self.bridge.gate.feedback_ready, lambda: self.feed(joints=False))
+        self.positions[1] = math.pi - 0.03
+        self.feed()
+        self.activation_pub.publish(Header(stamp=self.stamp()))
+        self.wait_for(lambda: self.bridge.gate.state.value == 'RUNNING')
+        stamp = self.stamp()
+        self.hand_pub.publish(HandState(header=Header(stamp=stamp), mode=HandState.MODE_MOVE,
+                                        hand_detected=True))
+        self.cmd_pub.publish(RobotCmd(header=Header(stamp=stamp), hold=False,
+                                     joint_positions=[0.12, -math.pi + 0.03]))
+        self.wait_for(lambda: bool(self.trajectories))
+        self.assertAlmostEqual(self.trajectories[-1].points[0].positions[1], math.pi + 0.03)
+
+    def test_feedback_gap_requires_new_stationary_window_before_reset(self):
+        self.activate_and_move()
+        self.assertTrue(self.call(self.stop))
+        self.wait_for(self.bridge.halt_confirmed, self.feed)
+        self.wait_for(lambda: not self.bridge.gate.feedback_ready, lambda: self.feed(joints=False))
+        self.feed()
+        self.assertFalse(self.call(self.reset))
+        self.wait_for(self.bridge.halt_confirmed, self.feed)
+        self.assertTrue(self.call(self.reset))
+
+    def test_valid_raw_hold_cannot_clear_invalid_hand_coordinates(self):
+        self.activate_and_move()
+
+        def invalid_hand():
+            stamp = self.stamp()
+            self.hand_pub.publish(HandState(header=Header(stamp=stamp), mode=HandState.MODE_MOVE,
+                                            hand_detected=True, x=math.nan))
+            self.feed(camera=False)
+
+        invalid_hand()
+        self.assertEqual(self.bridge.gate.fault.reason, 'INVALID_INPUT')
+        self.wait_for(self.bridge.halt_confirmed, invalid_hand)
+        self.assertFalse(self.call(self.reset))
+        self.feed(HandState.MODE_HOLD)
+        self.assertTrue(self.call(self.reset))
+
+    def test_clock_rewind_after_stop_requires_hold_and_feedback_in_new_clock(self):
+        self.activate_and_move()
+        self.assertTrue(self.call(self.stop))
+        self.wait_for(self.bridge.halt_confirmed, self.feed)
+        clock = self.probe.create_publisher(Clock, '/clock', 1)
+        for node in (self.bridge, self.probe):
+            node.set_parameters([Parameter('use_sim_time', value=True)])
+        self.wait_for(lambda: clock.get_subscription_count() == 2)
+        self.wait_for(lambda: not self.bridge.gate.halt_sent)
+        self.assertFalse(self.call(self.reset))
+        for i in range(5):
+            now = 10_000_000_000 + i * 40_000_000
+            clock.publish(Clock(clock=Time(nanoseconds=now).to_msg()))
+            self.wait_for(lambda: all(n.get_clock().now().nanoseconds == now
+                                      for n in (self.probe, self.bridge)))
+            self.feed()
+        self.assertEqual(self.bridge.gate.fault.reason, 'OPERATOR_STOP')
+        self.assertTrue(self.call(self.reset))

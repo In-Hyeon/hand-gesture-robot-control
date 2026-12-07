@@ -64,7 +64,7 @@ ROS 없이 확인: `cd hand_to_robot && python3 -m unittest discover -s test -v`
 ## 검증 상태
 - 단위 테스트 24개 (ROS 없이): 팀 규칙(0.2초, confidence 미사용, HOLD→MOVE 기준점 재설정, 모드 전환, 그리퍼 잠금, 속도·작업 공간 제한)
 - 가짜 시나리오 24초 연속 시험: 작업 공간·속도 제한 위반 없음 (`tools/offline_sim.png`)
-- ROS 노드: 가짜 rclpy 로 동작 흐름 확인. 실제 ROS 2 Jazzy 에서의 빌드·실행은 PR 올린 뒤 확인 필요
+- ROS 2 Jazzy에서 세 패키지를 빌드하고 `command_node → bridge_node → joint_trajectory_controller`를 5축 모의 하드웨어(`mock_components/GenericSystem`)에 연결했다. 합성 손 입력으로 관절 이동, HOLD, 수동 정지, RESET 후 새 활성화까지 확인했다. 브리지의 ROS 회귀 테스트는 빌드 환경을 불러온 뒤 저장소 루트에서 `python3 -m unittest discover -s tests -p test_bridge_integration.py -v`로 실행한다.
 - 후속 작업: 브리지의 그리퍼 구동, 팀 모델의 실제 로봇/Gazebo 연동
 
 ## 알려진 한계

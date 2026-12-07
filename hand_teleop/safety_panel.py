@@ -13,7 +13,8 @@ STATE_LABELS = {"READY": "조종 대기", "RUNNING": "조종 활성화됨", "STO
 FAULT_LABELS = {
     "OPERATOR_STOP": "사용자가 정지함",
     "HAND_INPUT_TIMEOUT": "카메라 입력 연결이 끊김",
-    "COMMAND_INPUT_TIMEOUT": "명령 생성 노드 연결이 끊김",
+    "COMMAND_INPUT_TIMEOUT": "새 프레임의 로봇 명령 수신이 끊김",
+    "ROS_CLOCK_RESET": "ROS 시계가 이전 시각으로 돌아감",
     "HAND_CLOCK_RESET": "손 인식 메시지 시각이 초기화됨",
     "HOLD_DISPATCH_FAILED": "자세 유지 명령을 보내지 못함",
     "JOINT_FEEDBACK_TIMEOUT": "관절 상태 수신이 끊김",
@@ -21,7 +22,7 @@ FAULT_LABELS = {
     "STALE_JOINT_FEEDBACK": "오래된 관절 상태가 들어옴",
     "INVALID_JOINT_FEEDBACK": "잘못된 관절 상태가 들어옴",
     "INVALID_HAND_STATE": "잘못된 손 인식 상태가 들어옴",
-    "INVALID_INPUT": "잘못된 손 좌표가 들어옴",
+    "INVALID_INPUT": "손 좌표 또는 로봇 목표 좌표가 잘못됨",
     "INVALID_COMMAND": "잘못된 이동 명령이 들어옴",
     "JOINT_JUMP": "관절 각도가 급격히 변함",
     "JOINT_LIMIT_EXCEEDED": "관절이 허용 각도를 벗어남",

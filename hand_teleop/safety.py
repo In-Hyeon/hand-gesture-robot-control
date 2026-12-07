@@ -193,6 +193,11 @@ class SafetyGate:
         self.stop(reason, detail)
         return False
 
+    def reset_feedback_clock(self):
+        """Discard feedback and halt evidence from the old ROS time line."""
+        self.halt_sent = False
+        self._reject_feedback("ROS_CLOCK_RESET")
+
     def observe_feedback(self, positions: Mapping[str, float], *, stamp, source_now):
         """Use a source-clock timestamp and a local monotonic expiry deadline."""
         received_at = self._clock()
@@ -251,11 +256,8 @@ class SafetyGate:
             self.stop("INVALID_INPUT", "Nonfinite or missing input coordinates")
         return self._input_valid and self.state is State.RUNNING
 
-    def submit(self, points: Sequence[JointCommand], send):
-        """Validate a complete command, then send only the checked snapshot."""
-        self.poll()
-        if self.state is not State.RUNNING:
-            return False
+    def checked_points(self, points: Sequence[JointCommand]):
+        """Return a validated snapshot, including when checking recovery during STOP."""
         try:
             checked = tuple(JointCommand(
                 None if point.positions is None else dict(point.positions),
@@ -263,28 +265,38 @@ class SafetyGate:
             ) for point in points)
         except (AttributeError, TypeError, ValueError):
             self.stop("INVALID_COMMAND", "Malformed joint command")
-            return False
+            return None
         if not checked or any(point.positions is None and point.velocities is None for point in checked):
             self.stop("INVALID_COMMAND", "Missing joint command")
-            return False
+            return None
         for point in checked:
             for values, is_velocity in ((point.positions, False), (point.velocities, True)):
                 if values is None:
                     continue
                 if set(values) != set(self.config.joints):
                     self.stop("INVALID_COMMAND", "Unexpected command joint names")
-                    return False
+                    return None
                 for name, value in values.items():
                     limit = self.config.joints[name]
                     if not _finite(value):
                         self.stop("INVALID_COMMAND", name)
-                        return False
+                        return None
                     if is_velocity and abs(value) > limit.max_velocity:
                         self.stop("JOINT_VELOCITY_LIMIT", name)
-                        return False
+                        return None
                     if not is_velocity and limit.lower is not None and not limit.lower <= value <= limit.upper:
                         self.stop("COMMAND_JOINT_LIMIT", name)
-                        return False
+                        return None
+        return checked
+
+    def submit(self, points: Sequence[JointCommand], send):
+        """Validate a complete command, then send only the checked snapshot."""
+        self.poll()
+        if self.state is not State.RUNNING:
+            return False
+        checked = self.checked_points(points)
+        if checked is None:
+            return False
         self.poll()  # Validation can consume the remainder of a feedback deadline.
         if self.state is not State.RUNNING:
             return False

@@ -48,6 +48,7 @@ class SafetyROS:
         return response
 
     def _reset(self, request, response):
+        self._poll()
         response.success = self.gate.reset()
         if response.success and self._on_reset is not None:
             self._on_reset()
