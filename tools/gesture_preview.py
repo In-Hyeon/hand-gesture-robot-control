@@ -5,12 +5,12 @@ ros_node.HandStateNode.step()과 같은 순서로 부른다: tracker → 튐 판
 
     python tools/gesture_preview.py --cam 1            # ZIO 웹캠
     python tools/gesture_preview.py --cam 0 --log runs/preview.csv   # 프레임 로그 + 처리 속도(runs/preview_perf.csv)
-    python tools/gesture_preview.py --cam 0 --record runs/preview.mp4 --log runs/preview.csv   # 화면(판정 표시 포함) 녹화
     python tools/gesture_preview.py --cam 0 --guide --steps 3-8,11-15 --log runs/redo.csv     # 가이드 일부 단계만 다시
-    python tools/gesture_preview.py --cam 0 --trials all --participant T02 --condition front_50cm         --record runs/T02_trials.mp4 --log runs/T02_trials.csv   # 평가 시행 (결과는 runs/T02_trials_trials.csv)
+    python tools/gesture_preview.py --cam 0 --trials all --participant T02 --condition front_50cm --log runs/T02_trials.csv   # 평가 시행 (결과는 runs/T02_trials_trials.csv)
 
 창 키: Space = 정지(12/5 팀 결정: Space는 정지 전용), a = 지금 추적 중인 손으로 활성화("조종 시작" 버튼 대신),
 q/Esc = 종료.
+카메라 영상은 저장하지 않는다(데이터 규칙: 원본 영상 대신 기록만). 남는 것은 --log CSV뿐.
 명령 손 샤카 0.5초 = 활성화(두 손이 보일 때 샤카가 아닌 손이 조작 손) / 정지, V자 = 높이,
 엄지·검지 모으기(pinch) = 그리퍼 CLOSE, 벌리기 = OPEN (--gripper fist_palm이면 주먹 = CLOSE, 손바닥 = OPEN).
 화면은 거울 반전(내 오른손이 화면 오른쪽). 빨강 = 조작 손, 파랑 = 명령 손, 회색 = 해제 중인 손.
@@ -20,6 +20,7 @@ import csv
 import math
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -206,15 +207,24 @@ class Preview:
         self.log = []  # 이벤트 (화면 아래에 최근 것 표시)
         self.track_ms = self.gesture_ms = 0.0  # 이번 프레임 처리 시간 (_perf.csv)
         self.fev = set()  # 이번 프레임 이벤트: activated / lost / overlap_ok / stopped (가이드 판정용)
+        self.refused = ""  # 마지막 활성화 거부 이유 (두 손이 같은 좌우)
 
     def event(self, t, text):
         self.log.append((t, text))
         print(f"{t:8.2f}s  {text}")
 
     def activate(self, hand):
-        """ros_node.activate()와 같다: 이 손을 조작 손으로 고정, 다음 프레임 하나는 HOLD."""
+        """ros_node.activate()와 같다: 이 손을 조작 손으로 고정, 다음 프레임 하나는 HOLD.
+        좌우는 최근 10프레임 다수결(tracker.stable_label), 두 손이 같은 좌우면 활성화 거부(#12)."""
         if hand is None:
             return False
+        label = self.tracker.stable_label(hand)
+        others = [c for c in self.tracker.hands if (c.x, c.y) != (hand.x, hand.y)]
+        if any(self.tracker.stable_label(c) == label for c in others):
+            self.refused = f"both hands labeled {SIDE.get(label, '?')}"
+            return False
+        if label != hand.handedness:
+            hand = replace(hand, handedness=label)
         self.tracker.follow(hand)
         self.raw_prev = (hand.x, hand.y)
         self.hold_once = True
@@ -236,10 +246,12 @@ class Preview:
             self.raw_prev = (hand.x, hand.y)
         else:
             self.raw_prev = None
+        # 조작 손이 명령 손 가까이에서 사라졌을 때만 겹침 대기, 화면 밖 이탈은 일반 손 소실 (ros_node, #12)
         lost_with_other = (hand is None and not self.tracker.ambiguous and self.tracker.hands
-                           and g_.armed and g_.last is not None)
+                           and g_.armed and g_.last is not None
+                           and g_.loss_is_overlap(self.tracker.other_pos, frame.shape[0] / frame.shape[1]))
         if (self.tracker.ambiguous or lost_with_other) and g_.last is not None and not g_.overlapping:
-            g_.overlap(t, other=self.tracker.other_pos)
+            g_.overlap(t, other=self.tracker.other_pos, max_s=None if self.tracker.ambiguous else g_.lost_wait_s)
             self.event(t, "hands overlapped: confirming control hand" if g_.overlapping else "hands overlapped: stop")
         relabel = self.tracker.relabel(g_.side) if g_.overlapping else None
         was_armed = g_.armed
@@ -265,7 +277,8 @@ class Preview:
             ok = self.activate(r.activate)
             if ok:
                 self.fev.add("activated")
-            self.event(t, f"shaka 0.5s: armed, control hand {SIDE.get(g_.side, '-')}" if ok else "shaka: failed")
+            self.event(t, f"shaka 0.5s: armed, control hand {SIDE.get(g_.side, '-')}" if ok
+                       else f"shaka: refused ({self.refused}), try again")
         elif r.stop and g_.armed:
             g_.disarm("stop gesture")
             self.event(t, "stop gesture (shaka 0.5s)")
@@ -308,10 +321,9 @@ def main():
     ap.add_argument("--cam", type=int, default=0)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--exposure", type=float,
+                    help="노출 고정 (Windows 예: -5 = 1/32초). 어두운 방에서 FPS가 20 아래로 떨어질 때. 기본은 자동")
     ap.add_argument("--guide", action="store_true", help="화면에 단계별 지시를 띄우고 끝나면 자동 종료 (로그에 step 열)")
-    ap.add_argument("--record", help="미리보기 화면(판정 글자 포함)을 mp4로 저장. 이미 있으면 _2, _3을 붙인다")
-    ap.add_argument("--min-fps", type=float, default=25.0,
-                    help="최근 0.5초 FPS가 이 값 이하이면 영상·로그를 기록하지 않는다(기본 25). 0이면 항상 기록")
     ap.add_argument("--log", help="프레임별 CSV (t, mode, gripper, 명령 손 제스처·신뢰도·pinch 비율, 손 수, guard 상태)")
     ap.add_argument("--gripper", choices=("pinch", "fist_palm"), default="pinch",
                     help="그리퍼 제스처: pinch(엄지·검지, 기본) 또는 fist_palm(주먹·손바닥)")
@@ -319,12 +331,14 @@ def main():
     ap.add_argument("--trials", choices=("all", "nonop", "intent"),
                     help="평가 시행: nonop(비조작 5종×4회, 꺼짐·조작 중) / intent(켜기·끄기·잡기·놓기 10회, 높이 5회) / all. "
                          "--log 필요, 결과는 <log>_trials.csv")
+    ap.add_argument("--reps", type=int, help="--trials 반복 수를 모두 이 값으로 (예: 1 = 한 번씩 훑기, 약 2분). 기본은 정식 횟수")
     ap.add_argument("--participant", default="", help="참여자 ID (예: T02). --trials 결과에 기록")
     ap.add_argument("--condition", default="", help="촬영 조건 (예: front_50cm). --trials 결과에 기록")
     a = ap.parse_args()
     if a.trials and (a.guide or not a.log):
         ap.error("--trials는 --guide와 같이 쓸 수 없고 --log가 필요하다")
-    runner = TrialRunner(build_plan(("nonop", "intent") if a.trials == "all" else (a.trials,))) if a.trials else None
+    reps = {} if a.reps is None else {"reps_intent": a.reps, "reps_height": a.reps, "reps_nonop": a.reps}
+    runner = TrialRunner(build_plan(("nonop", "intent") if a.trials == "all" else (a.trials,), **reps)) if a.trials else None
     order = parse_steps(a.steps, len(GUIDE)) if a.steps else list(range(len(GUIDE)))
     if a.gripper == "fist_palm":
         for i, say in FIST_PALM_SAY.items():
@@ -333,7 +347,10 @@ def main():
     cap = open_camera(a.cam, a.width, a.height, 30)
     if sys.platform == "win32":  # DirectShow는 해상도·FPS 뒤에 MJPG를 요청해야 적용된다(USB 2.0 웹캠 30 FPS용)
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    print(f"camera {a.cam}: {actual_settings(cap)}")
+    if a.exposure is not None:  # 어두우면 자동 노출이 길어져 카메라가 30 → 15~20 FPS로 떨어진다. 고정하면 30 FPS(대신 어두워짐)
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25 if sys.platform == "win32" else 1)  # 수동
+        cap.set(cv2.CAP_PROP_EXPOSURE, a.exposure)
+    print(f"camera {a.cam}: {actual_settings(cap)}" + (f", exposure {a.exposure}" if a.exposure is not None else ""))
     pv = Preview(gripper=a.gripper)
 
     def free(path):  # 같은 이름이 있으면 덮어쓰지 않고 _2, _3 ...
@@ -344,7 +361,6 @@ def main():
             i += 1
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
-    video = None
     writer, f, pw, pf = None, None, None, None
     if a.log:
         a.log = free(a.log)
@@ -355,11 +371,10 @@ def main():
         pp = free(Path(a.log).with_name(Path(a.log).stem + "_perf.csv"))
         pf = open(pp, "w", newline="", encoding="utf-8")  # 처리 속도: FPS가 낮아 안 남긴 프레임까지 전부
         pw = csv.writer(pf)
-        pw.writerow(["t", "fps", "track_ms", "gesture_ms", "recorded"])
+        pw.writerow(["t", "fps", "track_ms", "gesture_ms"])
     t0 = time.perf_counter()
     n, fps_t, fps = 0, t0, 0.0
-    stamps = []        # 최근 프레임 시각 (기록 여부 판단용 FPS)
-    skipped = 0        # FPS가 낮아 기록하지 않은 프레임 수
+    stamps = []        # 최근 프레임 시각 (최근 0.5초 FPS, _perf.csv)
     g_i, g_go, st, results = 0, False, None, {}  # 가이드: 단계 번호(0부터), 동작 중인지, 단계 통계, 단계별 결과
     g_t0, g_go_t, ok_since = None, None, None  # 준비 시작 시각, 동작 시작 시각, 기대 상태가 연속으로 맞기 시작한 시각
     last_call = -1e9  # 샤카가 마지막으로 보인 시각
@@ -389,9 +404,6 @@ def main():
             state, r = pv.step(frame, t)
             stamps = [s_ for s_ in stamps if t - s_ <= 0.5] + [t]
             fps_now = (len(stamps) - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 5 else 30.0
-            rec_ok = a.min_fps <= 0 or fps_now > a.min_fps
-            if not rec_ok:
-                skipped += 1
             tag = None
             advance = False
             failed = None  # 되돌릴 수 없는 실패 사유 (FAIL_IF)
@@ -441,11 +453,11 @@ def main():
                     tf.flush()
                     pv.event(t, f"trial {rc.no} {rc.label}: {rc.result}")
                 tag = f"T{ts.no}" if ts.phase == "go" else f"T{ts.no}p"
-            if writer and rec_ok:
+            if writer:
                 writer.writerow([f"{t:.3f}", tag or "", MODE_NAME[r.mode], r.gripper, r.gesture, f"{r.confidence:.3f}",
                                  "" if r.pinch is None else f"{r.pinch:.3f}", len(pv.tracker.hands), state, SIDE.get(pv.guard.side, "")])
             if pw:
-                pw.writerow([f"{t:.3f}", f"{fps_now:.1f}", f"{pv.track_ms:.2f}", f"{pv.gesture_ms:.3f}", int(rec_ok)])
+                pw.writerow([f"{t:.3f}", f"{fps_now:.1f}", f"{pv.track_ms:.2f}", f"{pv.gesture_ms:.3f}"])
             n += 1
             if time.perf_counter() - fps_t >= 1.0:
                 fps, n, fps_t = n / (time.perf_counter() - fps_t), 0, time.perf_counter()
@@ -493,18 +505,6 @@ def main():
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
             cv2.putText(img, f"{fps:.1f} FPS", (img.shape[1] - 110, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                         (255, 255, 255), 2)
-            if a.record:
-                if video is None:
-                    a.record = free(a.record)
-                    video = cv2.VideoWriter(str(a.record), cv2.VideoWriter_fourcc(*"mp4v"), 30,
-                                            (img.shape[1], img.shape[0]))
-                    print(f"recording to {a.record}")
-                if rec_ok:
-                    video.write(img)
-                cv2.circle(img, (img.shape[1] - 130, 24), 7, (0, 0, 255), -1)  # 녹화 중 표시 (영상에는 안 들어감)
-            if not rec_ok:
-                cv2.putText(img, f"FPS {fps_now:.0f} <= {a.min_fps:.0f}: NOT RECORDING", (10, 120),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             cv2.imshow("gesture_preview", img)
             raw = cv2.waitKey(1)
             key = raw & 0xFF
@@ -546,15 +546,13 @@ def main():
                 pv.event(t, f"step {order[g_i] + 1} redo")
             elif key == ord("a"):  # "조종 시작" 버튼 대신 (재시작은 샤카 또는 버튼, 12/5 팀 결정)
                 ok = pv.activate(pv.hand)
-                pv.event(t, "a key: armed" if ok else "a key: no hand")
+                pv.event(t, "a key: armed" if ok else "a key: no hand" if pv.hand is None
+                         else f"a key: refused ({pv.refused})")
             elif key == ord(" ") and pv.guard.armed:  # Space = 정지 전용
                 pv.guard.disarm("stop (Space)")
                 pv.event(t, "stop (Space)")
     finally:
-        print(f"frames not recorded (FPS <= {a.min_fps:.0f}): {skipped}")
         cap.release()
-        if video is not None:
-            video.release()
         pv.tracker.close()
         cv2.destroyAllWindows()
         if f:
