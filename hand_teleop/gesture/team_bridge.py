@@ -85,6 +85,8 @@ class GestureConfig:
     gripper_gesture: str = "pinch"  # "pinch"(원준 님 p_silmu 방식) | "fist_palm"(roles의 gripper_open/close)
     pinch_close: float = 0.22       # p_silmu hand_control.yaml pinch_close_ratio
     pinch_open: float = 0.30        # p_silmu hand_control.yaml pinch_open_ratio
+    pinch_open_frames: int = 12     # 열기(CLOSE → OPEN)만 더 길게 확인. 붙인 채 손목을 꺾거나 돌리면 검지 끝 랜드마크가
+                                    # 5~10프레임 튀어 OPEN이 됐다(12/8 진단 녹화: 12프레임이면 잘못 열림 0, 열기 0.4초)
     gripper_hand: str = "control"   # pinch를 볼 손: "control"(조작 손, 12/8 팀 합의) | "command"(명령 손, 이전 방식)
     pinch_settle_s: float = 0.7     # (gripper_hand="command"일 때만) 명령 손이 V자·샤카를 그만둔 뒤 이만큼은 pinch를 안 본다. V자를 내리며 손가락이
                                     # 말리는 중 엄지·검지가 잠깐 닿아 CLOSE가 되지 않게 (웹캠 시험: 0.51초에 닿음, 0.7초면 사라짐)
@@ -98,6 +100,8 @@ class GestureConfig:
             raise ValueError(f"gripper_hand must be 'control' or 'command', got {self.gripper_hand!r}")
         if not 0 < self.pinch_close < self.pinch_open:
             raise ValueError("pinch_close < pinch_open 이어야 한다")
+        if self.pinch_open_frames < 1:
+            raise ValueError("pinch_open_frames >= 1 이어야 한다")
         if self.pinch_settle_s < 0:
             raise ValueError("pinch_settle_s >= 0 이어야 한다")
 
@@ -187,7 +191,7 @@ class TwoHandGestures:
         return holding, fired
 
     def _pinch_step(self, ratio):
-        """히스테리시스 + 5프레임 연속 확정. 확정 전이면 바뀌려는 목표, 아니면 None."""
+        """히스테리시스 + 연속 확정(닫기 stable_frames=5, 열기 pinch_open_frames=12). 확정 전이면 바뀌려는 목표, 아니면 None."""
         if ratio is None:
             self._pinch_reset()
             return None
@@ -203,7 +207,7 @@ class TwoHandGestures:
         if want != self._pinch_cand:
             self._pinch_cand, self._pinch_n = want, 0
         self._pinch_n += 1
-        if self._pinch_n >= self.cfg.stable_frames:
+        if self._pinch_n >= (self.cfg.pinch_open_frames if want == GRIPPER_OPEN else self.cfg.stable_frames):
             self.gripper = want
             self._pinch_reset()
             return None

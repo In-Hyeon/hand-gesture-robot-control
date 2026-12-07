@@ -93,7 +93,8 @@ class HandStateNode(Node):
         gcfg = GestureConfig(gripper_gesture=p("gripper_gesture", "pinch").value,  # pinch | fist_palm
                              gripper_hand=p("gripper_hand", "control").value,  # control | command (pinch를 볼 손)
                              pinch_close=p("pinch_close", 0.22).value,
-                             pinch_open=p("pinch_open", 0.30).value)
+                             pinch_open=p("pinch_open", 0.30).value,
+                             pinch_open_frames=p("pinch_open_frames", 12).value)  # 열기만 더 길게 확인(물건 떨어뜨림 방지)
         self.gestures = TwoHandGestures(aspect=self.width / self.height, cfg=gcfg)  # 실제 프레임 크기로 step()에서 갱신
         self.gesture = None  # 이번 프레임 제스처 결과 (미리보기용)
 
