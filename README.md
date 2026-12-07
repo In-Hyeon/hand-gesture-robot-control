@@ -26,7 +26,7 @@ hand_teleop/             인식부 Python 코드
   camera.py                웹캠 열기 (노드와 도구가 같은 설정 사용)
   clutch.py                재개 보호: 손 소실·튐 뒤에는 활성화 전까지 조작 모드를 내지 않음, 짧은 끊김 유예
   ros_node.py              인식 노드: 웹캠 → tracker → 필터 → /hand/state 발행
-  gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·gripper, 활성화·정지)
+  gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·활성화·정지, 조작 손 pinch → gripper)
 tests/                     제스처 판별 테스트 (ROS·웹캠 불필요, python -m pytest -q tests)
 tools/
   check_env.py             웹캠 + MediaPipe 동작과 FPS 점검
@@ -90,19 +90,19 @@ models/                  MediaPipe 모델 (설치 스크립트가 받음, git �
   - 손 소실·튐·겹침 처리는 `ResumeGuard`와 `tracker` 한 곳에만 있다. 제스처 쪽에 따로 두지 않는다
 
 **제스처 판별 (`hand_teleop/gesture/`)**
-- 명령 손(조작 손이 아닌 손)의 제스처만 본다. 조작 손은 위치만 맡으므로 손모양이 바뀌어도 아무 일 없다.
+- 명령 손(조작 손이 아닌 손)은 활성화·정지·높이, 조작 손은 위치와 그리퍼(엄지·검지 pinch)를 맡는다. 조작 손의 다른 손모양(주먹·손바닥 등)은 아무 일 없다.
 
-| 명령 손 제스처 | 대기(IDLE) | 조작 중 |
+| 제스처 | 대기(IDLE) | 조작 중 |
 |---|---|---|
 | 샤카 0.5초 (엄지·새끼만 펴기) | 두 손이 보일 때 **샤카가 아닌 손을 조작 손으로 활성화** | **정지** (`guard.disarm`). 0.5초 확정 전에도 `HOLD` |
 | V자 | - | 하는 동안 `HEIGHT`, 5프레임 연속 V자가 아니면(내려도) `MOVE` |
-| 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (5프레임 연속일 때만). 바뀌는 중에는 `HOLD` |
+| **조작 손** 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (5프레임 연속일 때만). 바뀌는 중에는 `HOLD`(위치 고정). 짧게 톡 붙이면(5프레임 미만) 안 잡히니 잡는 동안 붙인 채로 유지 |
 
 - 샤카로 전환한 뒤에는 손을 풀었다가 다시 해야 다음 전환이 된다(활성화 직후 샤카를 계속 쥐고 있으면 `HOLD`, 풀면 `MOVE`).
 - `ResumeGuard`가 `HOLD`·`IDLE`이면 제스처와 상관없이 그 값이고, 그동안 `gripper`는 직전 값으로 고정된다.
 - 판별은 규칙 기반(손가락 관절 각도)이고, 랜드마크 x만 뒤집어 판별한다(규칙을 거울 영상으로 만들었기 때문). `/hand/state`의 x·y는 그대로다.
-- 그리퍼 pinch는 원준 님 저장소(p_silmu)의 `hand_features`·`DwellHysteresis`와 같은 식이다: 엄지끝~검지끝 거리 / 손목~중지 뿌리 거리가 0.22 미만이면 `CLOSE`, 0.30 초과면 `OPEN`, 그 사이는 직전 값 유지. 확정은 5프레임 연속. V자·샤카 중과 그만둔 뒤 0.7초(`pinch_settle_s`)는 그리퍼를 바꾸지 않는다.
-- 그리퍼 기본은 pinch(12/2 팀 결정 기준). 주먹/손바닥으로 바꾸려면 `-p gripper_gesture:=fist_palm` (역할표 `team_bridge.default_roles()`).
+- 그리퍼 pinch는 원준 님 저장소(p_silmu)의 `hand_features`·`DwellHysteresis`와 같은 식이다: 엄지끝~검지끝 거리 / 손목~중지 뿌리 거리가 0.22 미만이면 `CLOSE`, 0.30 초과면 `OPEN`, 그 사이는 직전 값 유지. 확정은 5프레임 연속. 명령 손 pinch(`gripper_hand:=command`)일 때만 V자·샤카 중과 그만둔 뒤 0.7초(`pinch_settle_s`)는 그리퍼를 바꾸지 않는다.
+- 그리퍼 기본은 조작 손 pinch(팀 합의로 명령 손에서 옮김). 명령 손 pinch로 되돌리려면 `-p gripper_hand:=command`, 명령 손 주먹/손바닥은 `-p gripper_gesture:=fist_palm` (역할표 `team_bridge.default_roles()`).
 - 재시작은 샤카 또는 `/hand/activate`("조종 시작" 버튼), Space는 정지 전용(12/5 결정).
 - 제어부: 그리퍼가 바뀌는 중·정지 후보(샤카 0.5초 전)에는 `HOLD`가 나가고, 확정되면 `HOLD → MOVE`라 기준점을 다시 잡으면 된다.
 - 테스트: `python -m pytest -q tests` (ROS·웹캠 없이 가짜 손으로 양손 시나리오)
@@ -135,7 +135,8 @@ ros2 topic echo /hand/state
 | `cam`, `width`, `height`, `fps` | 0, 640, 480, 30 | 웹캠 번호와 요청 해상도·FPS (실제 적용값은 시작 로그에 출력) |
 | `min_confidence` | 0.5 | MediaPipe 손 검출·존재·추적 임계값. 이보다 낮으면 손 없음(`IDLE`) |
 | `gestures` | true | 제스처 판별(양손 방식)로 mode·gripper를 정한다. false면 아래 `mode_when_tracking` 임시 동작, gripper는 항상 OPEN |
-| `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 주먹/손바닥 |
+| `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 명령 손 주먹/손바닥 |
+| `gripper_hand` | control | pinch를 볼 손. control = 조작 손, command = 명령 손(이전 방식) |
 | `pinch_close`, `pinch_open` | 0.22, 0.30 | pinch 비율(엄지끝~검지끝 / 손목~중지 뿌리)이 이보다 작으면 CLOSE, 크면 OPEN |
 | `mode_when_tracking` | idle | `gestures:=false`일 때 활성화 상태에서 손이 보이면 낼 mode (idle / move / height / hold) |
 | `overlap_frames` | 5 | 두 손 겹침 뒤 조작 손을 좌우 라벨로 확인할 연속 프레임 수. 0이면 겹치는 즉시 IDLE |
