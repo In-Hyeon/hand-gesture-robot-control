@@ -208,6 +208,11 @@ class HandStateNode(Node):
             # 발행하지 않는다: 제어부가 0.2초 끊김으로 "인식부 이상"을 감지해야 한다.
             # 카메라가 빠졌을 때 CPU를 100% 쓰며 헛도는 것을 막으려고 잠깐 쉰다.
             self.read_fail += 1
+            self.hand_last = None
+            if self.preview:
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord(" "), ord("x")):
+                    self.on_preview_key(key)
             self.get_logger().warn("camera read failed", throttle_duration_sec=2.0)
             time.sleep(0.01)
             return False
@@ -463,8 +468,11 @@ class HandStateNode(Node):
             if self.guard.armed:
                 self.guard.disarm(f"stop ({name})")
                 self.get_logger().info(f"disarmed (stop, {name})")
-            if (pending is None or pending.done()) and self.preview_stop_client.service_is_ready():
-                self.preview_stop_future = self.preview_stop_client.call_async(Trigger.Request())
+            if pending is None or pending.done():
+                if self.preview_stop_client.service_is_ready():
+                    self.preview_stop_future = self.preview_stop_client.call_async(Trigger.Request())
+                else:
+                    self.get_logger().warn("/robot_safety/stop unavailable; bridge stop unconfirmed")
 
     def _speed_diag(self, t: float, hand):
         """진단: 조작 중(무장, 겹침 대기 아님) 손 속도 구간별 프레임 수와, 손을 놓친 순간 직전 속도."""

@@ -9,7 +9,8 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
-STATE_LABELS = {"READY": "조종 대기", "RUNNING": "조종 활성화됨", "STOPPED": "정지됨"}
+STATE_LABELS = {"WAITING_FOR_MODEL": "로봇 모델 수신 대기", "READY": "조종 대기",
+                "RUNNING": "조종 활성화됨", "STOPPED": "정지됨"}
 FAULT_LABELS = {
     "OPERATOR_STOP": "사용자가 정지함",
     "HAND_INPUT_TIMEOUT": "카메라 입력 연결이 끊김",
@@ -172,7 +173,7 @@ def main():
             request(hand_client, "손 인식 시작", hand_ready)
 
         def stop():
-            safety_action(stop_client, "정지", "정지 요청을 보냈습니다.", "정지 요청 전송에 실패했습니다.")
+            safety_action(stop_client, "정지", "정지 요청을 보냈습니다.", "제어기 정지 미확인. 위의 상태를 확인하세요.")
 
         def reset():
             safety_action(reset_client, "정지 해제", "정지가 해제됐습니다. 다시 시작할 수 있습니다.",

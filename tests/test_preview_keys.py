@@ -68,3 +68,14 @@ class PreviewKeysTest(unittest.TestCase):
                 preview(10.8)
                 self.node.activate.assert_not_called()
                 self.assertFalse(self.node.guard.armed)
+
+    def test_failed_camera_read_still_processes_space(self):
+        self.node.cap, self.node.get_clock = Mock(), Mock()
+        self.node.cap.read.return_value = (False, None)
+        self.node.preview, self.node.read_fail = True, 0
+        self.assertTrue(self.node.guard.arm(self.hand))
+        with patch.object(ros_node.cv2, 'waitKey', return_value=ord(' ')):
+            self.assertFalse(ros_node.HandStateNode.step(self.node))
+        self.assertIsNone(self.node.hand_last)
+        self.assertFalse(self.node.guard.armed)
+        self.node.preview_stop_client.call_async.assert_called_once()

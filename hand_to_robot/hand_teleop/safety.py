@@ -125,12 +125,12 @@ class SafetyGate:
     def feedback_ready(self):
         return self._feedback_deadline is not None and self._clock() <= self._feedback_deadline
 
-    def stop(self, reason="OPERATOR_STOP", detail=""):
+    def stop(self, reason="OPERATOR_STOP", detail="", *, detected_at=None):
         if reason == "HAND_INPUT_TIMEOUT":
             self._needs_hand_recovery = True
         if self.state is not State.STOPPED:
             self.state = State.STOPPED
-            self.fault = StopEvent(reason, detail, self._clock())
+            self.fault = StopEvent(reason, detail, self._clock() if detected_at is None else detected_at)
         if not self.halt_sent:
             try:
                 if self._request_halt() is False:

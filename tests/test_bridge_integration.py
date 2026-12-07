@@ -19,7 +19,7 @@ if rclpy is not None:
     from robot_cmd_msgs.msg import RobotCmd
     from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import JointState
-    from std_msgs.msg import Header
+    from std_msgs.msg import Header, String
     from std_srvs.srv import Trigger
     from trajectory_msgs.msg import JointTrajectory
 
@@ -28,6 +28,26 @@ NAMES = ['joint1', 'joint2']
 URDF = ('<robot name="test">'
         '<joint name="joint1" type="revolute"><limit lower="-1" upper="1" velocity="3"/></joint>'
         '<joint name="joint2" type="continuous"><limit velocity="3"/></joint></robot>')
+
+
+@unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')
+class BridgeStartupTest(unittest.TestCase):
+    def test_stop_before_robot_description_survives_model_arrival(self):
+        rclpy.init(args=[])
+        self.addCleanup(rclpy.try_shutdown)
+        node = BridgeNode(parameter_overrides=[Parameter('joint_names', value=NAMES)])
+        self.addCleanup(node.destroy_node)
+        stop = node.create_client(Trigger, '/robot_safety/stop')
+        reset = node.create_client(Trigger, '/robot_safety/reset')
+        for client in (stop, reset):
+            self.assertTrue(client.wait_for_service(timeout_sec=2))
+            result = client.call_async(Trigger.Request())
+            rclpy.spin_until_future_complete(node, result, timeout_sec=2)
+            self.assertFalse(result.result().success)
+        node.on_description(String(data=URDF))
+        self.assertEqual(node.gate.state.value, 'STOPPED')
+        self.assertEqual(node.gate.fault.reason, 'OPERATOR_STOP')
+        self.assertFalse(node.gate.activate())
 
 
 @unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')

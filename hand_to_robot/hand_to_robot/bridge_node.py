@@ -51,7 +51,7 @@ class BridgeNode(Node):
         feedback_topic = self.declare_parameter('joint_state_topic', '/joint_states').value
 
         self.gate = None
-        self.safety = None
+        self.safety = SafetyROS(self, None, poll=self.poll_safety, on_reset=self.after_reset)
         self.hand_stamp = self.command_stamp = 0
         self.hand_deadline = self.command_deadline = 0
         self.activation_stamp = self.get_clock().now().nanoseconds
@@ -86,8 +86,7 @@ class BridgeNode(Node):
         config = SafetyConfig.from_urdf(description, self.safety_config)
         self.gate = SafetyGate(config, self.publish_hold, self.halt_confirmed,
                                hand_input_ready=self.inputs_ready)
-        self.safety = SafetyROS(self, self.gate, poll=self.poll_safety, on_reset=self.after_reset)
-        self.safety.publish_status()
+        self.safety.attach_gate(self.gate)
 
     def inputs_ready(self):
         now = time.monotonic()
