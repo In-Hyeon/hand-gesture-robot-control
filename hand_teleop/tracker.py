@@ -4,6 +4,7 @@ ROS 없이 돌아가는 순수 Python. ROS 노드는 이 모듈을 감싸기만 
 좌표 규칙은 hand_teleop_msgs/README.md 참고 (좌우 반전 안 한 영상, 두 축 모두 영상 너비로 정규화).
 """
 import math
+from collections import Counter, deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -96,10 +97,10 @@ class HandTracker:
         self._other_missed = 0   # 다른 손이 안 보인 연속 프레임 수
         self.other_keep = 15     # 다른 손 위치를 기억하는 프레임 수 (30fps에서 0.5초)
         self.relabel_sep = 2 * near  # 겹침 뒤 확인할 때 두 손이 떨어져 있어야 하는 거리 (교차 도중 재개 방지)
-
-    def reset(self):
-        """추적 대상을 잊는다."""
-        self.prev = None
+        # 손별 MediaPipe 원래 라벨 기록(위치 연속성으로 이어 붙임). 활성화 때 좌우를 한 프레임이 아니라 다수결로 정한다
+        # (12/6 의견 ②: 활성화 순간 라벨이 틀리면 조작 손 좌우가 잘못 고정돼 겹침 뒤 확인이 실패)
+        self.label_frames = 10
+        self._tracks: list[dict] = []   # {"x", "y", "labels": deque, "missed"}
 
     def follow(self, hand: Hand):
         """다음 프레임부터 이 손을 추적한다(위치 연속성 기준점). 양손 방식에서 명령 손이 샤카를 하면
@@ -109,6 +110,32 @@ class HandTracker:
         rest = [c for c in self.hands if (c.x, c.y) != (hand.x, hand.y)]  # 이번 프레임의 다른 손 = 명령 손 위치
         o = min(rest, key=lambda c: (c.x - hand.x) ** 2 + (c.y - hand.y) ** 2, default=None)
         self._other_prev = (o.x, o.y) if o is not None else None
+
+    def stable_label(self, hand: Hand) -> int:
+        """이 손(이번 프레임 self.hands 중 하나)의 최근 label_frames 프레임 원래 라벨 다수결. 동률이면 최근 값.
+        기록이 없으면 이번 프레임 라벨."""
+        tr = next((k for k in self._tracks if (k["x"], k["y"]) == (hand.x, hand.y) and not k["missed"]), None)
+        if tr is None or not tr["labels"]:
+            return hand.handedness
+        counts = Counter(tr["labels"])
+        best = max(counts.values())
+        return next(lb for lb in reversed(tr["labels"]) if counts[lb] == best)
+
+    def _update_tracks(self, hands: list[Hand]):
+        """손별 라벨 기록을 위치 연속성(near 이내 가장 가까운 기록)으로 이어 붙인다. recent_frames 넘게 안 보이면 버린다."""
+        free = list(self._tracks)
+        for k in free:
+            k["missed"] += 1
+        for h in sorted(hands, key=lambda c: c.x):
+            k = min(free, key=lambda k: math.hypot(k["x"] - h.x, k["y"] - h.y), default=None)
+            if k is not None and math.hypot(k["x"] - h.x, k["y"] - h.y) <= self.near:
+                free.remove(k)
+            else:
+                k = {"labels": deque(maxlen=self.label_frames)}
+                self._tracks.append(k)
+            k.update(x=h.x, y=h.y, missed=0)
+            k["labels"].append(h.handedness)
+        self._tracks = [k for k in self._tracks if k["missed"] <= self.recent_frames]
 
     @property
     def other_pos(self) -> tuple[float, float] | None:
@@ -185,6 +212,7 @@ class HandTracker:
                          and math.hypot(hand.x - self._other_prev[0], hand.y - self._other_prev[1])
                          < math.hypot(hand.x - self.prev.x, hand.y - self.prev.y))
         self.hands = hands
+        self._update_tracks(hands)
         self.others = [c for c in hands if hand is None or (c.x, c.y) != (hand.x, hand.y)]
         if not self.ambiguous:  # 구분된 프레임에서만 명령 손 위치를 갱신한다
             ref = hand if hand is not None else self.prev
@@ -302,4 +330,16 @@ if __name__ == "__main__":
     res = fake([("Right", 0.47), ("Left", 0.59)])                    # 교차 도중(0.12) → 확인 불가
     tr.process(img, 466)
     assert tr.relabel(RIGHT) is None
+    # stable_label: 활성화 순간 한 프레임 라벨이 틀려도 최근 다수결로 맞는 쪽 (12/6 의견 ②)
+    tr2 = HandTracker()
+    tr2._lm.close()
+    tr2._lm = NS(detect_for_video=lambda im, t: res, close=lambda: None)
+    for i in range(6):
+        res = fake([("Right", 0.30 + 0.005 * i), ("Left", 0.75)])
+        tr2.process(img, 500 + 33 * i)
+    res = fake([("Left", 0.33), ("Left", 0.75)])                     # 이번 프레임만 오른손이 L
+    tr2.process(img, 800)
+    right = min(tr2.hands, key=lambda c: c.x)
+    assert right.handedness == LEFT and tr2.stable_label(right) == RIGHT
+    assert tr2.stable_label(max(tr2.hands, key=lambda c: c.x)) == LEFT
     print("tracker self-check OK")

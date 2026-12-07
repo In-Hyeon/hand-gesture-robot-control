@@ -16,24 +16,26 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 - -p gestures:=false면 이전 임시 동작: 무장 중 손이 보이면 `mode_when_tracking` 값, gripper는 항상 OPEN.
 - 재개 보호 (clutch.py ResumeGuard): 시작할 때, 그리고 손을 놓치거나 위치가 튀면 무장이 풀린다.
   손이 다시 보여도 IDLE이고, 손이 보이는 상태에서 활성화해야 다시 조작 모드가 나간다(안전 규칙 "재개는 클러치 또는 버튼으로만").
-  활성화 제스처가 붙기 전까지는 서비스로 활성화한다:
+  재개는 명령 손 샤카(제스처) 또는 "조종 시작" 버튼(/hand/activate, 미리보기 a 키). Space는 정지 전용(12/6 결정):
     ros2 service call /hand/activate std_srvs/srv/Trigger
   시뮬레이션 연동 시험에서 매번 부르기 번거로우면 -p auto_resume:=true (손이 다시 보이면 바로 재개, 실물에서는 쓰지 않는다).
 - 짧은 끊김 유예: 무장 중 손을 `grace_frames`(기본 2) 프레임 이하·`grace_s`(기본 0.1)초 이하로 놓치면
   해제하지 않고 hand_detected=false + mode=HOLD로 기다린다. 조작 손이 놓친 위치에서 max_jump 이내로
   다시 잡히면 그대로 재개한다. 끄려면 -p grace_frames:=0.
 - 조작 손 고정 (양손 방식): activate(hand)로 정한 손만 위치 연속성으로 추적한다. 두 손이 겹치거나 교차해
-  구분할 수 없으면 HOLD로 `overlap_s`(1.5초)까지 기다리고, 조작 손 좌우 라벨의 손이 조작 손 쪽(겹치기 전 명령 손
+  구분할 수 없으면 HOLD로 `overlap_s`(3초)까지 기다리고, 조작 손 좌우 라벨의 손이 조작 손 쪽(겹치기 전 명령 손
   자리보다 조작 손 자리에 가까움)에서 `overlap_frames`(5) 프레임 연속 확인되면 재개, 아니면 IDLE.
   -p overlap_frames:=0이면 겹치는 즉시 IDLE. 활성화 직후 한 프레임은 HOLD(제어부 기준점 재설정).
 - min_confidence: MediaPipe의 손 검출·존재·추적 임계값. 이보다 낮은 손은 MediaPipe가 버려서
   hand_detected=false(→ IDLE)가 된다. 메시지의 confidence(좌우 판별 점수)는 항상 0.5 이상이라
   그 값과 비교하는 방식으로는 일시정지가 걸리지 않는다.
 
-미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함). 창에서 Space = 활성화.
-    양손 방식 시험용(제스처가 붙기 전): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
+미리보기: -p preview:=true면 카메라 화면 창을 띄운다(거울 반전 표시, 저장 안 함).
+    창에서 a = 활성화(지금 추적 중인 손, "조종 시작" 버튼과 같음), Space·x = 정지(조작 중일 때만).
+    Space는 정지 전용이라 다시 눌러도 활성화되지 않는다(12/6 결정).
+    양손 방식 시험용(제스처를 끄고 시험할 때): o = 명령 손 샤카 대신. 조작 손을 화면에 두고 다른 손으로 o를 누른 뒤
     5초 안에 그 손(명령 손, 파랑 원)을 올려 두 손이 0.5초 보이면 조작 손으로 활성화.
-    p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로). x = 정지.
+    p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로).
     손 점검·시연용. 화면 표시에 프레임당 1~2ms가 더 든다.
 
 필터: `filter` 파라미터로 none / ma / deadzone / oneeuro 중 선택 (기본 none = 원본 좌표).
@@ -45,8 +47,10 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
   필터를 켠 채 rosbag2로 녹화해도 원본이 남는다. 제어에는 쓰지 않는다 (hand_teleop_msgs/README.md).
 """
 import math
+from collections import deque
 import sys
 import time
+from dataclasses import replace
 
 import cv2
 import rclpy
@@ -102,8 +106,19 @@ class HandStateNode(Node):
         self.auto_resume = p("auto_resume", False).value
         self.guard = ResumeGuard(auto_resume=self.auto_resume, grace_frames=p("grace_frames", 2).value,
                                  grace_s=p("grace_s", 0.1).value, max_jump=self.max_jump,
-                                 overlap_frames=p("overlap_frames", 5).value, overlap_s=p("overlap_s", 1.5).value)
+                                 overlap_frames=p("overlap_frames", 5).value, overlap_s=p("overlap_s", 3.0).value,
+                                 overlap_near=p("overlap_near", 1.0).value,
+                                 edge_margin=p("edge_margin", 0.08).value,
+                                 lost_wait_s=p("lost_wait_s", 1.2).value)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
+        # 진단: 조작 중 손 속도별 프레임 수와 손 놓침 횟수(빠르게 움직이면 흐려져 놓침, 12/7). 종료 때 표로 출력
+        self.spd_win: deque = deque()          # 최근 0.2초 조작 손 원본 위치 (t, x, y)
+        self.spd_last: float | None = None     # 직전 프레임 손 속도 (정규화/초)
+        self.spd_frames: dict[int, int] = {}   # 속도 구간(100px/s 단위) → 조작 중 손이 보인 프레임 수
+        self.spd_losses: dict[int, int] = {}   # 속도 구간 → 그 속도에서 손을 놓친 횟수
+        # 미리보기 속도 경고: 이보다 빠르면 "too fast". 12/7 측정에서 200px/s 미만은 놓침 0, 250px/s부터 놓침
+        self.speed_warn = p("speed_warn", 180.0).value   # px/s (640px 영상 기준)
+        self.spd_warn_t = -1.0                 # 마지막으로 빠른 속도를 본 시각 (경고를 잠깐 유지)
         self.hold_once = False  # 활성화 직후 한 프레임 HOLD (제어부 기준점 재설정)
         self.one_since = None   # auto_resume: 화면에 손이 하나만 보이기 시작한 시각
         self.overlap_ok = 0     # 겹침 뒤 라벨 확인으로 재개한 횟수
@@ -146,11 +161,21 @@ class HandStateNode(Node):
 
     def activate(self, hand) -> bool:
         """이 손을 조작 손으로 정하고 무장한다. 손이 없으면 False. 다음 프레임부터 조작 모드가 나간다.
-        - 버튼(/hand/activate, 미리보기 Space): 지금 추적 중인 손(hand_last)
+        - 버튼(/hand/activate, 미리보기 a 키): 지금 추적 중인 손(hand_last)
         - 양손 방식 제스처(제스처 판별 파트): 명령 손이 샤카를 0.5초 유지하면 다른 손(self.tracker.others 중 하나).
           step() 사이(발행 뒤)에 부른다. 정지 제스처는 self.guard.disarm("stop gesture")."""
         if hand is None:
             return False
+        # 좌우는 이번 한 프레임 라벨이 아니라 최근 10프레임 다수결로 정한다(12/6 의견 ②)
+        label = self.tracker.stable_label(hand)
+        others = [c for c in self.tracker.hands if (c.x, c.y) != (hand.x, hand.y)]
+        if any(self.tracker.stable_label(c) == label for c in others):
+            # 조작 손과 다른 손이 같은 좌우로 잡히면 겹침 뒤 라벨 확인이 불가능하다 → 활성화하지 않는다(판단이 애매하면 정지)
+            self.get_logger().info(f"activate refused: both hands labeled {'L' if label == 1 else 'R'}, try again")
+            return False
+        if label != hand.handedness:
+            self.get_logger().info(f"activate: label this frame {hand.handedness} → recent majority {label}")
+            hand = replace(hand, handedness=label)
         self.tracker.follow(hand)
         # 튐 판정·필터를 새 조작 손 기준으로 다시 시작한다. 안 하면 다른 손을 지정했을 때
         # 직전 추적 손과의 거리를 튐으로 보고 바로 해제된다(12/3 코드 점검).
@@ -181,6 +206,7 @@ class HandStateNode(Node):
         t_proc = time.perf_counter()
         hand = self.tracker.process(frame, int((t_proc - self.t0) * 1000), side=self.guard.side,
                                     armed=self.guard.armed)
+        self._speed_diag(t_proc, hand)
         if self.guard.overlapping:
             hand = None  # 겹침 대기 중: 어느 손인지 확인 전이므로 손 소실로 낸다(hand_detected=false + HOLD)
         self.hand_last = hand
@@ -235,18 +261,22 @@ class HandStateNode(Node):
                     and (self.one_since is None or t - self.one_since < 0.5))
         prev_last = self.guard.last
         # 두 손 겹침: 위치 유예(2프레임)로는 재개하지 않는다. 그 사이 두 손이 서로를 지나가면 조작 손 자리에 온
-        # 명령 손으로 재개된다(12/3 교차 시뮬레이션). 대신 HOLD로 overlap_s(1.5초)까지 기다리며 좌우 라벨로 다시 확인한다.
+        # 명령 손으로 재개된다(12/3 교차 시뮬레이션). 대신 HOLD로 overlap_s(3초)까지 기다리며 좌우 라벨로 다시 확인한다.
         # 다른 손이 보이는데 조작 손을 놓친 경우도 같다(교차 중 MediaPipe가 조작 손을 통째로 놓침, 12/3 손 시험).
         # 손이 하나도 없는 일반 손 소실은 기존 짧은 끊김 유예.
+        # 단 직전 조작 손이 명령 손 가까이 있었고 화면 가장자리가 아닐 때만(가려짐). 화면 밖으로 나간 손은 일반 손 소실
+        # → 유예 뒤 IDLE, 재개는 다시 활성화(12/6 의견 ③: 대기 중 다시 들어온 손으로 자동 재개되던 문제)
         lost_with_other = (hand is None and not self.tracker.ambiguous and self.tracker.hands
-                           and self.guard.armed and self.guard.last is not None)
+                           and self.guard.armed and self.guard.last is not None
+                           and self.guard.loss_is_overlap(self.tracker.other_pos, frame.shape[0] / frame.shape[1]))
         if ((self.tracker.ambiguous or lost_with_other) and self.guard.last is not None
                 and not self.guard.overlapping):
             self.ov_why, self.ov_range = {}, {}
             if lost_with_other:
                 self.tracker.ambiguous_info = (f"control hand lost, {len(self.tracker.hands)} other hand(s) in view")
-            self.guard.overlap(t, other=self.tracker.other_pos)
-            wait = (f"waiting for control hand label up to {self.guard.overlap_s}s" if self.guard.overlapping
+            self.guard.overlap(t, other=self.tracker.other_pos,
+                               max_s=None if self.tracker.ambiguous else self.guard.lost_wait_s)
+            wait = (f"waiting for control hand label up to {self.guard.ov_max}s" if self.guard.overlapping
                     else "stop")
             self.get_logger().info(f"hands overlapped ({self.tracker.ambiguous_info}): {wait}")
         relabel = None
@@ -295,9 +325,9 @@ class HandStateNode(Node):
             self.grace_fail += self.state == HOLD
             why = self.guard.reason
             if "not confirmed" in why:
-                g = self.guard
-                ref = (f"before overlap control@{g.ov_ref[0]:.2f} other@{g.ov_other[0]:.2f}" if g.ov_other
-                       else f"before overlap control@{g.ov_ref[0]:.2f} other@?") if g.ov_ref else ""
+                gd = self.guard  # g는 제스처 결과라 다른 이름 (같은 이름이면 아래 활성화 처리에서 AttributeError)
+                ref = (f"before overlap control@{gd.ov_ref[0]:.2f} other@{gd.ov_other[0]:.2f}" if gd.ov_other
+                       else f"before overlap control@{gd.ov_ref[0]:.2f} other@?") if gd.ov_ref else ""
                 rng = ", ".join(f"{k} x {lo:.2f}~{hi:.2f}" for k, (lo, hi) in sorted(self.ov_range.items()))
                 lab = {1: "L", 2: "R"}
                 now = ", ".join(f"{lab.get(h.handedness, '?')}@{h.x:.2f}" for h in self.tracker.hands)
@@ -334,7 +364,7 @@ class HandStateNode(Node):
         return True
 
     def show(self, frame, hand, msg):
-        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). Space = 활성화."""
+        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). a = 활성화, Space·x = 정지."""
         h, w = frame.shape[:2]
         armed = msg.mode != HandState.MODE_IDLE  # 조작 중(MOVE/HEIGHT/HOLD)일 때만 조작 손 색으로 표시
         gray = (160, 160, 160)
@@ -360,6 +390,17 @@ class HandStateNode(Node):
             status += "  hands overlapped"
         cv2.putText(frame, status, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+        if armed:
+            # 속도 경고: 빠르면 영상이 흐려져 손을 놓친다(놓치면 HOLD → 로봇이 멈췄다 감). 경고는 0.7초 유지
+            spd = (self.spd_last or 0.0) * 640
+            fast = time.perf_counter() - self.spd_warn_t < 0.7
+            bar_w = int(min(spd / (2 * self.speed_warn), 1.0) * 200)
+            cv2.rectangle(frame, (10, h - 75), (210, h - 63), (80, 80, 80), 1)
+            cv2.rectangle(frame, (10, h - 75), (10 + bar_w, h - 63), (0, 0, 255) if fast else (0, 200, 0), -1)
+            cv2.line(frame, (110, h - 78), (110, h - 60), (255, 255, 255), 1)  # 경고 기준 (막대 절반)
+            if fast:
+                cv2.putText(frame, "TOO FAST - slow down", (220, h - 62),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         if self.gesture is not None:
             g = self.gesture
             grip = "CLOSE" if msg.gripper == HandState.GRIPPER_CLOSE else "OPEN"
@@ -388,21 +429,67 @@ class HandStateNode(Node):
             else:
                 cv2.putText(frame, f"show both hands: {self.other_until - now:.1f}s", (10, 65),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 128, 0), 2)
-        cv2.putText(frame, "Space: activate  o/p: two-hand activate (5s)  x: stop", (10, h - 15),
+        cv2.putText(frame, "a: activate  o/p: two-hand activate (5s)  Space/x: stop", (10, h - 15),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         cv2.imshow("hand_state_node", frame)
         key = cv2.waitKey(1) & 0xFF
-        if key == ord(" "):
+        if key == ord("a"):  # "조종 시작" 버튼 대신 (/hand/activate와 같음)
             ok = self.activate(self.hand_last)
-            self.get_logger().info(f"Space: {'armed' if ok else 'no hand: show your hand first'}")
+            self.get_logger().info(f"a: {'armed' if ok else 'no hand: show your hand first'}")
         elif key in (ord("o"), ord("p")):  # 양손 방식 시험용(명령 손 샤카 대신). 5초 안에 두 손이 0.5초 보이면 활성화
             # o: 추적 중인 손(회색 실선)을 조작 손으로. p: 다른 손(회색 원)을 조작 손으로 = 제스처 흐름과 같은 경로
             self.other_until, self.two_since = time.perf_counter() + 5.0, None
             self.other_pick = "tracked" if key == ord("o") else "other"
-        elif key == ord("x"):  # 정지 제스처 대신
+        elif key in (ord(" "), ord("x")):  # 정지 전용 (12/6 결정: Space = 정지, 다시 눌러도 활성화 안 됨)
+            self.other_until = self.two_since = None  # o/p 활성화 예약도 취소 (안 하면 정지 뒤 두 손을 보이면 활성화됨)
             if self.guard.armed:
-                self.guard.disarm("stop (x key)")
-                self.get_logger().info("disarmed (stop, x key): call /hand/activate to resume")
+                name = "Space" if key == ord(" ") else "x key"
+                self.guard.disarm(f"stop ({name})")
+                self.get_logger().info(f"disarmed (stop, {name}): shaka or a / /hand/activate to resume")
+
+    def _speed_diag(self, t: float, hand):
+        """진단: 조작 중(무장, 겹침 대기 아님) 손 속도 구간별 프레임 수와, 손을 놓친 순간 직전 속도."""
+        if not self.guard.armed or self.guard.overlapping:
+            self.spd_win.clear()
+            self.spd_last = None
+            return
+        px = 640  # 정규화 좌표 → 640px 영상 기준 픽셀
+        if hand is None:
+            if self.spd_win and self.spd_last is None:  # 다시 잡은 첫 프레임에 바로 놓침: 속도 모름
+                self.spd_losses[-1] = self.spd_losses.get(-1, 0) + 1
+            if self.spd_last is not None:
+                b = int(self.spd_last * px // 100)
+                self.spd_losses[b] = self.spd_losses.get(b, 0) + 1
+                self.get_logger().info(f"control hand lost at speed {self.spd_last * px:.0f}px/s "
+                                       f"(~{self.spd_last * px * 0.68:.0f}mm/s hand)")
+            self.spd_win.clear()
+            self.spd_last = None
+            return
+        self.spd_win.append((t, hand.x, hand.y))
+        while len(self.spd_win) > 2 and t - self.spd_win[1][0] >= 0.2:
+            self.spd_win.popleft()
+        t0, x0, y0 = self.spd_win[0]
+        if t > t0:  # 2프레임부터 잰다(재개 직후 바로 놓치는 경우도 세려고)
+            self.spd_last = math.hypot(hand.x - x0, hand.y - y0) / (t - t0)
+            if self.spd_last * px > self.speed_warn:
+                self.spd_warn_t = t
+            b = int(self.spd_last * px // 100)
+            self.spd_frames[b] = self.spd_frames.get(b, 0) + 1
+
+    def speed_table(self) -> str:
+        """속도 구간별 손 놓침률. 1px ≈ 손 공간 0.68mm(11/26 실측, 노트북 웹캠·손 거리 기준)."""
+        keys = sorted(set(self.spd_frames) | set(self.spd_losses))
+        if not keys:
+            return "speed vs loss: no data (activate and move the control hand)"
+        rows = []
+        for b in [k for k in keys if k >= 0]:
+            n, k = self.spd_frames.get(b, 0), self.spd_losses.get(b, 0)
+            rate = f"{k / n * 30:.2f}/s" if n else "-"
+            rows.append(f"  {b * 100:4d}-{b * 100 + 99:4d}px/s (~{b * 68:3d}-{b * 68 + 67:3d}mm/s): "
+                        f"{n:4d} frames, lost {k:2d} ({rate})")
+        if self.spd_losses.get(-1):
+            rows.append(f"  speed unknown (lost on the first frame after reacquire): lost {self.spd_losses[-1]}")
+        return "speed vs loss (control hand, armed):\n" + "\n".join(rows)
 
     def summary(self) -> str:
         dt = time.perf_counter() - self.t0
@@ -434,6 +521,7 @@ def main(args=None):
         pass
     finally:
         print(node.summary(), file=sys.stderr)
+        print(node.speed_table(), file=sys.stderr)
         node.close()
         node.destroy_node()
         rclpy.try_shutdown()
