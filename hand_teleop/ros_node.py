@@ -441,6 +441,7 @@ class HandStateNode(Node):
             self.other_until, self.two_since = time.perf_counter() + 5.0, None
             self.other_pick = "tracked" if key == ord("o") else "other"
         elif key in (ord(" "), ord("x")):  # 정지 전용 (12/6 결정: Space = 정지, 다시 눌러도 활성화 안 됨)
+            self.other_until = self.two_since = None  # o/p 활성화 예약도 취소 (안 하면 정지 뒤 두 손을 보이면 활성화됨)
             if self.guard.armed:
                 name = "Space" if key == ord(" ") else "x key"
                 self.guard.disarm(f"stop ({name})")
