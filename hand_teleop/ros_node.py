@@ -64,6 +64,7 @@ from std_srvs.srv import Trigger
 from hand_teleop_msgs.msg import HandState
 from hand_teleop.camera import actual_settings, open_camera
 from hand_teleop.clutch import HOLD, IDLE, OPERATE, ResumeGuard
+from hand_teleop import preview_ui
 from hand_teleop.filters import make_filter
 from hand_teleop.gesture.team_bridge import GestureConfig, TwoHandGestures
 from hand_teleop.tracker import HandTracker
@@ -375,7 +376,9 @@ class HandStateNode(Node):
         return True
 
     def show(self, frame, hand, msg):
-        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). a = 활성화, Space·x = 정지."""
+        """미리보기 창. 거울 반전해서 보여 준다(화면의 오른쪽 = 내 오른쪽). a = 활성화, Space·x = 정지.
+        카메라는 preview_ui.SCALE배로 키우고, 상태는 오른쪽 패널(preview_ui.compose)에 낸다."""
+        frame = cv2.resize(frame, None, fx=preview_ui.SCALE, fy=preview_ui.SCALE)
         h, w = frame.shape[:2]
         armed = msg.mode != HandState.MODE_IDLE  # 조작 중(MOVE/HEIGHT/HOLD)일 때만 조작 손 색으로 표시
         gray = (160, 160, 160)
@@ -387,47 +390,34 @@ class HandStateNode(Node):
             col = gray if not armed else (0, 0, 255) if ctrl else (255, 128, 0)
             pts = [(int(p[0] * w), int(p[1] * h)) for p in c.landmarks]  # 랜드마크는 x·y 각각 너비·높이로 정규화
             for i, j in HAND_LINES:
-                cv2.line(frame, pts[i], pts[j], col, 1)
+                cv2.line(frame, pts[i], pts[j], col, 2, cv2.LINE_AA)
             for q in pts:
-                cv2.circle(frame, q, 2, col, -1)
+                cv2.circle(frame, q, 3, col, -1, cv2.LINE_AA)
         for c in self.tracker.others:
-            cv2.circle(frame, (int(c.x * w), int(c.y * w)), 8, (255, 128, 0) if armed else gray, 2)
+            cv2.circle(frame, (int(c.x * w), int(c.y * w)), 12, (255, 128, 0) if armed else gray, 2)
         if hand is not None:
             if armed:
-                cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 6, (0, 0, 255), -1)
-                cv2.circle(frame, (int(msg.x * w), int(msg.y * w)), 4, (0, 255, 0), -1)
+                cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 9, (0, 0, 255), -1)
+                cv2.circle(frame, (int(msg.x * w), int(msg.y * w)), 6, (0, 255, 0), -1)
             else:
-                cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 8, gray, 2)
+                cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 12, gray, 2)
         frame = cv2.flip(frame, 1)
         mode = {v: k.upper() for k, v in MODES.items()}[msg.mode]
         lock = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
-        color = {"MOVE": (0, 200, 0), "HEIGHT": (0, 200, 0), "HOLD": (0, 200, 255)}.get(mode, (0, 0, 255))
-        status = f"{mode}  control={lock}" if armed else f"{mode}  not armed (control hand set on activation)"
+        note = None
         if self.guard.overlapping:
-            status += "  overlap: confirming control hand"
+            note = "overlap: confirming control hand"
         elif self.n - self.last_overlap <= 3:
-            status += "  hands overlapped"
-        cv2.putText(frame, status, (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-        if armed:
-            # 속도 경고: 빠르면 영상이 흐려져 손을 놓친다(놓치면 HOLD → 로봇이 멈췄다 감). 경고는 0.7초 유지
-            spd = (self.spd_last or 0.0) * 640
-            fast = time.perf_counter() - self.spd_warn_t < 0.7
-            bar_w = int(min(spd / (2 * self.speed_warn), 1.0) * 200)
-            cv2.rectangle(frame, (10, h - 75), (210, h - 63), (80, 80, 80), 1)
-            cv2.rectangle(frame, (10, h - 75), (10 + bar_w, h - 63), (0, 0, 255) if fast else (0, 200, 0), -1)
-            cv2.line(frame, (110, h - 78), (110, h - 60), (255, 255, 255), 1)  # 경고 기준 (막대 절반)
-            if fast:
-                cv2.putText(frame, "TOO FAST - slow down", (220, h - 62),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            note = "hands overlapped"
+        # 속도 경고: 빠르면 영상이 흐려져 손을 놓친다(놓치면 HOLD → 로봇이 멈췄다 감). 경고는 0.7초 유지
+        view = dict(mode=mode, armed=armed, side=lock, gripper="CLOSE" if msg.gripper == HandState.GRIPPER_CLOSE else "OPEN",
+                    speed=(self.spd_last or 0.0) * 640, speed_warn=self.speed_warn,
+                    fast=armed and time.perf_counter() - self.spd_warn_t < 0.7,
+                    filter=self.filter.name, grip_hand=self.gestures.cfg.gripper_hand)
         if self.gesture is not None:
             g = self.gesture
-            grip = "CLOSE" if msg.gripper == HandState.GRIPPER_CLOSE else "OPEN"
-            bar = self.gestures.clutch_progress(self.get_clock().now().nanoseconds * 1e-9)
-            cv2.putText(frame, f"command: {g.gesture} {g.confidence:.2f}  gripper={grip}"
-                        + (f"  pinch {g.pinch:.2f}" if g.pinch is not None else "")
-                        + (f"  shaka {bar:.0%}" if bar > 0 else ""), (10, 100),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            view.update(gesture=g.gesture, confidence=g.confidence, pinch=g.pinch,
+                        shaka=self.gestures.clutch_progress(self.get_clock().now().nanoseconds * 1e-9))
         if self.other_until is not None:
             # 명령 손 샤카 0.5초 대신: o를 누른 뒤 5초 안에 두 손이 0.5초 연속으로 보이면,
             # 나중에 올린 손(파랑)을 명령 손으로 보고 먼저 있던 추적 중인 손을 조작 손으로 정한다
@@ -446,11 +436,9 @@ class HandStateNode(Node):
                 self.get_logger().info(f"{self.other_pick}: failed: two hands not seen for 0.5s within 5s")
                 self.other_until = self.two_since = None
             else:
-                cv2.putText(frame, f"show both hands: {self.other_until - now:.1f}s", (10, 65),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 128, 0), 2)
-        cv2.putText(frame, "a: activate  o/p: two-hand activate (5s)  Space/x: stop", (10, h - 15),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-        cv2.imshow("hand_state_node", frame)
+                note = f"show both hands: {self.other_until - now:.1f}s"
+        view["note"] = note
+        preview_ui.show(preview_ui.compose(frame, view))
         key = cv2.waitKey(1) & 0xFF
         if key == ord("a"):  # "조종 시작" 버튼 대신 (/hand/activate와 같음)
             ok = self.activate(self.hand_last)
