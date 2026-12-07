@@ -67,6 +67,9 @@ from hand_teleop.clutch import HOLD, IDLE, OPERATE, ResumeGuard
 from hand_teleop.filters import make_filter
 from hand_teleop.gesture.team_bridge import GestureConfig, TwoHandGestures
 from hand_teleop.tracker import HandTracker
+from mediapipe.tasks.python.vision import HandLandmarksConnections
+
+HAND_LINES = [(c.start, c.end) for c in HandLandmarksConnections.HAND_CONNECTIONS]  # 미리보기 손 뼈대
 
 MODES = {"idle": HandState.MODE_IDLE, "move": HandState.MODE_MOVE,
          "height": HandState.MODE_HEIGHT, "hold": HandState.MODE_HOLD}
@@ -379,6 +382,14 @@ class HandStateNode(Node):
         # 정규화가 너비 기준이라 y도 w를 곱한다.
         # 조작 중: 조작 손 원본(빨강)·필터 출력(초록), 다른 손(명령 손 후보) 파랑.
         # 해제 중: 조작 손이 정해지지 않았으므로(활성화할 때 정해진다) 모든 손을 회색으로만 표시
+        for c in self.tracker.hands:  # 랜드마크 21개와 손 뼈대 (조작 손 빨강, 다른 손 파랑, 해제 중 회색)
+            ctrl = hand is not None and (c.x, c.y) == (hand.x, hand.y)
+            col = gray if not armed else (0, 0, 255) if ctrl else (255, 128, 0)
+            pts = [(int(p[0] * w), int(p[1] * h)) for p in c.landmarks]  # 랜드마크는 x·y 각각 너비·높이로 정규화
+            for i, j in HAND_LINES:
+                cv2.line(frame, pts[i], pts[j], col, 1)
+            for q in pts:
+                cv2.circle(frame, q, 2, col, -1)
         for c in self.tracker.others:
             cv2.circle(frame, (int(c.x * w), int(c.y * w)), 8, (255, 128, 0) if armed else gray, 2)
         if hand is not None:
