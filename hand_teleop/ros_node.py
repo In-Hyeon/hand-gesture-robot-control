@@ -38,9 +38,9 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
     p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로).
     손 점검·시연용. 화면 표시에 프레임당 1~2ms가 더 든다.
 
-필터: `filter` 파라미터로 none / ma / deadzone / oneeuro / stateaware 중 선택 (기본 none = 원본 좌표).
+필터: `filter` 파라미터로 none / ma / deadzone / oneeuro / stateaware 중 선택 (기본 stateaware: 필터 비교에서 목표를 만족하며 지연이 가장 짧음, 빠른 떨림 72%·지연 12ms. 원본 좌표가 필요하면 none).
     stateaware = 상태 인지형(정지면 beta_still로 강하게, 이동이면 beta_move로 빠르게, filters.StateAware).
-    .venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro -p oneeuro_beta:=10.0
+    .venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro   # 고정 One Euro로 되돌릴 때
 - 손을 놓치면 필터를 초기화한다. 다시 잡힌 첫 프레임은 원본 그대로 나간다.
 - 한 프레임에 max_jump(정규화 단위)보다 멀리 튀면 다른 손으로 넘어간 것으로 보고
   그 프레임을 IDLE로 내고 필터를 초기화한다. 제어부는 IDLE → MOVE에서 기준점을 새로 잡으므로 로봇이 튀지 않는다.
@@ -91,11 +91,11 @@ class HandStateNode(Node):
         self.gestures = TwoHandGestures(aspect=self.width / self.height, cfg=gcfg)  # 실제 프레임 크기로 step()에서 갱신
         self.gesture = None  # 이번 프레임 제스처 결과 (미리보기용)
 
-        filter_name = p("filter", "none").value
+        filter_name = p("filter", "stateaware").value
         filter_params = {
             "ma": {"window": p("ma_window", 5).value},
             "deadzone": {"radius": p("deadzone_radius", 0.003).value},
-            "oneeuro": {"min_cutoff": p("oneeuro_min_cutoff", 1.0).value,
+            "oneeuro": {"min_cutoff": p("oneeuro_min_cutoff", 0.005).value,  # 필터 비교 선정값(75%·38ms)
                         "beta": p("oneeuro_beta", 10.0).value,
                         "d_cutoff": p("oneeuro_d_cutoff", 1.0).value},
             "stateaware": {"min_cutoff": p("stateaware_min_cutoff", 0.5).value,
