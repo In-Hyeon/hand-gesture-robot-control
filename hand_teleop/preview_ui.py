@@ -99,13 +99,17 @@ def compose(cam, v: dict) -> np.ndarray:
 
     # speed
     y0 = y
-    y = _card(p, y, 74, "HAND SPEED")
-    if v["armed"] and v.get("speed") is not None:
-        warn = v["speed_warn"]
-        _text(p, f"{v['speed']:.0f} px/s", (24, y0 + 50), 0.6, RED if v.get("fast") else FG)
-        _bar(p, 150, y0 + 38, PANEL_W - 180, v["speed"] / (2 * warn), RED if v.get("fast") else GREEN, marks=(0.5,))
+    y = _card(p, y, 80, "HAND SPEED")
+    warn, bx, bw = v["speed_warn"], 150, PANEL_W - 180  # 막대 끝 = 상한선(speed_warn)의 2배
+    armed_spd = v["armed"] and v.get("speed") is not None
+    if armed_spd:
+        _text(p, f"{v['speed']:.0f} px/s", (24, y0 + 56), 0.6, RED if v.get("fast") else FG)
     else:
-        _text(p, "-", (24, y0 + 50), 0.6, DIM)
+        _text(p, "-", (24, y0 + 56), 0.6, DIM)
+    _bar(p, bx, y0 + 44, bw, v["speed"] / (2 * warn) if armed_spd else 0, RED if v.get("fast") else GREEN)
+    lx = bx + bw // 2  # 상한선: 이보다 빠르면 영상이 흐려져 손을 놓친다
+    cv2.line(p, (lx, y0 + 34), (lx, y0 + 66), RED, 3)
+    _text(p, f"limit {warn:.0f}", (lx - 34, y0 + 28), 0.45, RED)
 
     # 색 안내 (카메라 화면)
     _text(p, "red = control hand   blue = command hand", (16, y + 14), 0.45, DIM)
