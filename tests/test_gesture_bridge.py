@@ -183,8 +183,19 @@ def test_pinch_gripper_with_hold_while_changing():
     assert r.gripper == GRIPPER_CLOSE and r.mode == MODE_MOVE
     r = n.run("peace", 0.3, control_gesture="ok")  # 명령 손 V자 중에도 집은 채로
     assert r.mode == MODE_HEIGHT and r.gripper == GRIPPER_CLOSE
-    r = n.run(None, 0.3, control_gesture="palm")  # 벌리면 OPEN
+    r = n.run(None, 0.3, control_gesture="palm")  # 벌려도 9프레임으로는 아직 (열기는 12프레임)
+    assert r.gripper == GRIPPER_CLOSE and r.mode == MODE_HOLD
+    r = n.run(None, 0.2, control_gesture="palm")  # 벌리면 OPEN
     assert r.gripper == GRIPPER_OPEN and r.mode == MODE_MOVE
+
+
+def test_short_landmark_glitch_does_not_open():
+    # 12/8 진단 녹화: 붙인 채 손목을 꺾으면 검지 끝이 5~10프레임 튀어 비율이 OPEN 쪽으로 나왔다 → 열리면 안 됨
+    n = activated()
+    n.run(None, 0.3, control_gesture="ok")
+    n.run(None, 10 * DT, control_gesture="palm")
+    r = n.run(None, 0.3, control_gesture="ok")
+    assert r.gripper == GRIPPER_CLOSE and r.mode == MODE_MOVE
 
 
 def test_control_pinch_right_after_v_is_not_delayed():
@@ -210,7 +221,7 @@ def test_command_hand_option_keeps_old_behavior():
     assert r.gripper == GRIPPER_CLOSE and r.mode == MODE_MOVE
     r = n.run(None, 0.5)
     assert r.gripper == GRIPPER_CLOSE  # 명령 손을 내려도 마지막 목표 유지
-    r = n.run("palm", 0.3, control_gesture="ok")  # 이 방식에서는 조작 손 pinch 무시
+    r = n.run("palm", 0.5, control_gesture="ok")  # 이 방식에서는 조작 손 pinch 무시
     assert r.gripper == GRIPPER_OPEN
     # 웹캠 시험에서 있던 경우: V자를 내리며 손가락이 말리는 중 엄지·검지가 닿음(0.51초) → V자 뒤 0.7초는 pinch 안 봄
     n = activated(cfg())
@@ -226,6 +237,8 @@ def test_pinch_settle_validation():
         GestureConfig(pinch_settle_s=-0.1)
     with pytest.raises(ValueError):
         GestureConfig(gripper_hand="left")
+    with pytest.raises(ValueError):
+        GestureConfig(pinch_open_frames=0)
 
 
 def test_pinch_hysteresis_and_five_frames():
@@ -235,10 +248,10 @@ def test_pinch_hysteresis_and_five_frames():
     for _ in range(10):  # 0.22~0.30 사이: 직전 값 유지
         assert g._pinch_step(0.26) is None
     assert g.gripper == GRIPPER_CLOSE
-    for _ in range(4):
+    for _ in range(11):  # 열기는 12프레임 (pinch_open_frames)
         g._pinch_step(0.35)
-    g._pinch_step(0.10)  # 4프레임 만에 끊기면 처음부터
-    for _ in range(4):
+    g._pinch_step(0.10)  # 11프레임 만에 끊기면 처음부터
+    for _ in range(11):
         g._pinch_step(0.35)
     assert g.gripper == GRIPPER_CLOSE
     g._pinch_step(0.35)

@@ -35,6 +35,7 @@ tools/
   gesture_preview.py       제스처 + 재개 보호 미리보기 (ROS 없이, 노드와 같은 순서). Windows에서도 동작
   evaluate_trials.py       평가 시행 결과(*_trials.csv) → 활성화·정지 실패율, 그리퍼·높이 성공률, 오작동률 (참여자 평균 ± 95% CI), 처리 속도(FPS·손 인식·제스처 판별 ms)
   compare_filters.py       녹화 CSV로 필터·파라미터 오프라인 비교 (빠른 떨림 감소율, 지연, 5mm 반영률, 추종 오차)
+  pinch_check.py           그리퍼 pinch 진단: 자세별(정면·손목 꺾음·옆으로 돌림·이동) 단계 안내에 따라 랜드마크 좌표를 녹화(영상 저장 안 함)
   mp_smoothing_check.py    MediaPipe VIDEO 모드와 IMAGE 모드의 정지 떨림 비교 (내부 보정 여부 확인)
   setup_ros_jazzy.sh       ROS 2 Jazzy, rosbag2, .venv-ros, MediaPipe 모델 설치
 models/                  MediaPipe 모델 (설치 스크립트가 받음, git 제외)
@@ -97,7 +98,7 @@ models/                  MediaPipe 모델 (설치 스크립트가 받음, git �
 |---|---|---|
 | 샤카 0.5초 (엄지·새끼만 펴기) | 두 손이 보일 때 **샤카가 아닌 손을 조작 손으로 활성화** | **정지** (`guard.disarm`). 0.5초 확정 전에도 `HOLD` |
 | V자 | - | 하는 동안 `HEIGHT`, 5프레임 연속 V자가 아니면(내려도) `MOVE` |
-| **조작 손** 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (5프레임 연속일 때만). 바뀌는 중에는 `HOLD`(위치 고정). 짧게 톡 붙이면(5프레임 미만) 안 잡히니 잡는 동안 붙인 채로 유지 |
+| **조작 손** 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (닫기 5프레임, 열기 12프레임 연속일 때만). 바뀌는 중에는 `HOLD`(위치 고정). 짧게 톡 붙이면(5프레임 미만) 안 잡히니 잡는 동안 붙인 채로 유지 |
 
 - 샤카로 전환한 뒤에는 손을 풀었다가 다시 해야 다음 전환이 된다(활성화 직후 샤카를 계속 쥐고 있으면 `HOLD`, 풀면 `MOVE`).
 - `ResumeGuard`가 `HOLD`·`IDLE`이면 제스처와 상관없이 그 값이고, 그동안 `gripper`는 직전 값으로 고정된다.
@@ -139,6 +140,7 @@ ros2 topic echo /hand/state
 | `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 명령 손 주먹/손바닥 |
 | `gripper_hand` | control | pinch를 볼 손. control = 조작 손, command = 명령 손(이전 방식) |
 | `pinch_close`, `pinch_open` | 0.22, 0.30 | pinch 비율(엄지끝~검지끝 / 손목~중지 뿌리)이 이보다 작으면 CLOSE, 크면 OPEN |
+| `pinch_open_frames` | 12 | 그리퍼 열기(CLOSE → OPEN) 확정 프레임 수(닫기는 5). 붙인 채 손목을 꺾거나 돌리면 검지 끝 랜드마크가 잠깐 튀어 열리는 것을 막는다. 대신 벌린 뒤 약 0.4초 뒤에 열린다 |
 | `mode_when_tracking` | idle | `gestures:=false`일 때 활성화 상태에서 손이 보이면 낼 mode (idle / move / height / hold) |
 | `overlap_frames` | 5 | 두 손 겹침 뒤 조작 손을 좌우 라벨로 확인할 연속 프레임 수. 0이면 겹치는 즉시 IDLE |
 | `overlap_s` | 3.0 | 겹침 대기 최대 시간(초). 넘으면 IDLE |
