@@ -38,7 +38,8 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
     p = o와 같은데 추적 중이 아닌 손을 조작 손으로 정한다(제스처 흐름과 같은 경로).
     손 점검·시연용. 화면 표시에 프레임당 1~2ms가 더 든다.
 
-필터: `filter` 파라미터로 none / ma / deadzone / oneeuro 중 선택 (기본 none = 원본 좌표).
+필터: `filter` 파라미터로 none / ma / deadzone / oneeuro / stateaware 중 선택 (기본 none = 원본 좌표).
+    stateaware = 상태 인지형(정지면 beta_still로 강하게, 이동이면 beta_move로 빠르게, filters.StateAware).
     .venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro -p oneeuro_beta:=10.0
 - 손을 놓치면 필터를 초기화한다. 다시 잡힌 첫 프레임은 원본 그대로 나간다.
 - 한 프레임에 max_jump(정규화 단위)보다 멀리 튀면 다른 손으로 넘어간 것으로 보고
@@ -97,6 +98,11 @@ class HandStateNode(Node):
             "oneeuro": {"min_cutoff": p("oneeuro_min_cutoff", 1.0).value,
                         "beta": p("oneeuro_beta", 10.0).value,
                         "d_cutoff": p("oneeuro_d_cutoff", 1.0).value},
+            "stateaware": {"min_cutoff": p("stateaware_min_cutoff", 0.5).value,
+                           "beta_still": p("stateaware_beta_still", 0.0).value,
+                           "beta_move": p("stateaware_beta_move", 50.0).value,
+                           "speed_th": p("stateaware_speed_th", 0.0125).value,
+                           "hold_s": p("stateaware_hold_s", 0.1).value},
         }.get(filter_name, {})
         self.filter = make_filter(filter_name, **filter_params)
         # 30fps에서 0.1/프레임 = 초당 영상 너비 3배. 정상적인 손 이동보다 훨씬 빠르다

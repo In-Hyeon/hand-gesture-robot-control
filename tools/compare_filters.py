@@ -9,11 +9,14 @@
     5mm 반영률       fine: 손을 멈춘 구간(hold)을 찾아 연속 hold 사이 이동량을 원본·필터로 비교. 목표 90% 이상
     이동 중 추종 오차  move: 원본 대비 필터 출력의 2D RMS 오차. 목표 없음(보고). 지연만큼 시간을 맞춘 오차도 같이
                      (전체 = 늦어서 생긴 오차 + 모양이 뭉개져서 생긴 오차, 지연 보정 = 뒤쪽만)
+    느린 이동 반영률  still 녹화에 5mm/s 경사(3초)를 더해, 경사 끝에서 필터 출력이 따라간 비율. 목표 90% 이상.
+                     정지에서 출력을 얼리는 필터(데드존, 정지 평활이 지나친 상태 인지형)가 빠른 떨림·5mm 반영
+                     (멈춘 뒤 따라잡으면 통과)만으로는 걸러지지 않아 추가(12/7). 5mm 픽셀 크기는 fine 녹화에서 잰다
     정지 떨림 감소율  still: 1초 창마다 2D 표준편차 → 평균. 참고값(이전 지표). 떨림 에너지 대부분이 1Hz 미만의
                      실제 손 흔들림이라(11/26 실측) 지연 없이 줄일 수 없어 목표에서 뺐다
 비율·시간 지표는 mm 배율 없이 계산된다. 배율(--mm-per-unit)은 절대 떨림·추종 오차를 mm로 보고할 때만 쓴다.
 
-선정 규칙: 지연 ≤ 50ms 이고 반영률 ≥ 90% 인 조합 중 빠른 떨림 감소율이 가장 큰 것. 추종 오차는 표에 보고.
+선정 규칙: 지연 ≤ 50ms, 5mm 반영률 ≥ 90%, 느린 이동 반영률 ≥ 90% 인 조합 중 빠른 떨림 감소율이 가장 큰 것. 추종 오차는 표에 보고.
 
 결과: <out>/all.csv (전체 조합), <out>/summary.md (필터별 최적값 표), <out>/*.png (원본 vs 선정 필터)
 """
@@ -28,7 +31,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from hand_teleop.filters import make_filter  # noqa: E402
 
-LAT_MAX_MS, REFLECT_MIN, HF_MIN = 50.0, 0.90, 0.70
+LAT_MAX_MS, REFLECT_MIN, HF_MIN, SLOW_MIN = 50.0, 0.90, 0.70, 0.90
 
 GRID = {
     "none": [{}],
@@ -36,6 +39,10 @@ GRID = {
     "deadzone": [{"radius": r} for r in (0.0005, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.006, 0.008)],
     "oneeuro": [{"min_cutoff": mc, "beta": b} for mc, b in itertools.product(
         (0.005, 0.01, 0.02, 0.03, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0), (0, 1, 2, 5, 10, 20, 50, 100))],
+    # 상태 인지형(정지/이동): 정지 beta_still × 이동 beta_move × 상태 판정 속도 임계값 × 정지 전환 대기
+    "stateaware": [{"min_cutoff": mc, "beta_still": bs, "beta_move": bm, "speed_th": th, "hold_s": hs}
+                   for mc, bs, bm, th, hs in itertools.product(
+                       (0.001, 0.005, 0.05, 0.5), (0, 1, 2, 5), (5, 10, 20, 50), (0.0075, 0.0125, 0.025, 0.05), (0.1, 0.2, 0.5))],
 }
 
 
@@ -174,6 +181,19 @@ def tracking_error(t, det, x, y, fx, fy, lag_ms=0.0, warmup=0.5):
     return float(np.sqrt(np.concatenate(res).mean())) if res else np.nan
 
 
+def slow_follow(name, params, t, det, x, y, speed, start=5.0, dur=3.0):
+    """느린 이동 반영률: 정지 녹화의 start초부터 dur초 동안 x에 speed(정규화/초) 경사를 더하고, 경사 끝 0.2초의
+    필터 출력이 경사 전 0.5초 대비 얼마나 움직였는지 / 실제로 더한 이동량. 실제 떨림 위에 느린 이동을 얹은 시험."""
+    t0 = t[0] + start
+    xs = x + np.clip(t - t0, 0, dur) * speed
+    fx, _ = apply(name, params, t, det, xs, y)
+    pre = (t >= t0 - 0.5) & (t < t0) & det
+    end = (t >= t0 + dur - 0.2) & (t < t0 + dur) & det
+    if not pre.any() or not end.any():
+        return np.nan
+    return float((fx[end].mean() - fx[pre].mean()) / (xs[end].mean() - xs[pre].mean()))
+
+
 def holds(t, det, x, y, speed_th=0.0125, min_hold=0.5, half=0.17):
     """미세 이동 녹화에서 손을 멈춘 구간 찾기. 원본을 ±half초 평균으로 다듬고,
     ±half초 앞뒤 위치 차이로 속도를 구해 speed_th(정규화 단위/초, 640px에서 8px/s) 미만이 min_hold초 이상이면 hold."""
@@ -246,6 +266,10 @@ def main():
     min_step = raw_jit
     _, raw_steps = reflection(*fine, fine[2], fine[3], hold_list, min_step)
     px = args.width
+    px_per_mm = np.mean(raw_steps) * px / 5 if raw_steps else 7.3  # fine 녹화의 5mm 이동 크기로 환산
+    slow_speed = 5 * px_per_mm / px  # 5mm/s (정규화/초)
+    if np.isnan(slow_follow("none", {}, *still, slow_speed)):  # 없으면 모든 조합이 이유 없이 탈락한다
+        sys.exit("still 녹화가 너무 짧거나 4.5~8초 사이에 손이 끊겼다: 8초 이상, 손을 화면에 둔 채 다시 녹화할 것")
     print(f"\n원본 정지 떨림: {raw_jit * px:.2f}px" + (f" = {raw_jit * args.mm_per_unit:.2f}mm" if args.mm_per_unit else "")
           + f", 빠른 떨림(≈2Hz 이상): {raw_hf * px:.3f}px")
     print(f"미세 이동: hold {len(hold_list)}개, 비교한 이동 {len(raw_steps)}번, "
@@ -266,21 +290,22 @@ def main():
             trk_lag = tracking_error(*move, mfx, mfy, lag_ms=lat)
             ffx, ffy = apply(name, params, *fine)
             refl, _ = reflection(*fine, ffx, ffy, hold_list, min_step)
+            slow = slow_follow(name, params, *still, slow_speed)
             hf_red = 1 - hf / raw_hf
-            ok = lat <= LAT_MAX_MS and refl >= REFLECT_MIN
+            ok = lat <= LAT_MAX_MS and refl >= REFLECT_MIN and slow >= SLOW_MIN
             rows.append({"filter": name, "params": params, "reduction": 1 - jit / raw_jit, "jitter_px": jit * px,
                          "hf_reduction": hf_red, "latency_ms": lat, "reflection": refl,
-                         "track_px": trk * px, "track_lag_px": trk_lag * px,
+                         "slow": slow, "track_px": trk * px, "track_lag_px": trk_lag * px,
                          "pass": ok and hf_red >= HF_MIN, "eligible": ok})
         print(f"  {name}: {len(grid)}개 조합 완료")
 
     with open(args.out / "all.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["filter", "params", "hf_reduction", "latency_ms", "reflection", "track_px", "track_lag_px",
+        w.writerow(["filter", "params", "hf_reduction", "latency_ms", "reflection", "slow_follow", "track_px", "track_lag_px",
                     "reduction", "jitter_px", "eligible", "meets_all"])
         for r in rows:
             w.writerow([r["filter"], r["params"], f"{r['hf_reduction']:.3f}", f"{r['latency_ms']:.0f}",
-                        f"{r['reflection']:.3f}", f"{r['track_px']:.3f}", f"{r['track_lag_px']:.3f}",
+                        f"{r['reflection']:.3f}", f"{r['slow']:.3f}", f"{r['track_px']:.3f}", f"{r['track_lag_px']:.3f}",
                         f"{r['reduction']:.3f}", f"{r['jitter_px']:.3f}", r["eligible"], r["pass"]])
 
     mm = args.mm_per_unit / px if args.mm_per_unit else None  # px → mm
@@ -292,6 +317,7 @@ def main():
         p = ", ".join(f"{k}={v}" for k, v in r["params"].items()) or "-"
         mark = "✅" if r["pass"] else ("⚠️ 빠른 떨림 감소 부족" if r["eligible"] else "❌")
         return (f"| {r['filter']} | {p} | {r['hf_reduction']:.0%} | {r['latency_ms']:.0f} | {r['reflection']:.0%} | "
+                f"{r['slow']:.0%} | "
                 f"{trk(r['track_px'])} | {trk(r['track_lag_px'])} | {r['reduction']:.0%} | {mark} |")
 
     lines = [f"# 필터 비교 결과", "",
@@ -301,13 +327,14 @@ def main():
              + f", 빠른 떨림(≈2Hz 이상) {raw_hf * px:.3f}px",
              f"- 미세 이동 비교 {len(raw_steps)}번, 원본 이동량 평균 "
              f"{np.mean(raw_steps) * px if raw_steps else float('nan'):.1f}px",
-             f"- 조건: 지연 ≤ {LAT_MAX_MS:.0f}ms, 반영률 ≥ {REFLECT_MIN:.0%} 중 빠른 떨림 감소 최대 "
+             f"- 조건: 지연 ≤ {LAT_MAX_MS:.0f}ms, 5mm 반영률 ≥ {REFLECT_MIN:.0%}, 느린 이동(5mm/s = {5 * px_per_mm:.1f}px/s) "
+             f"반영률 ≥ {SLOW_MIN:.0%} 중 빠른 떨림 감소 최대 "
              f"(목표 {HF_MIN:.0%} 이상). 추종 오차는 보고(목표 없음), 정지 떨림 감소는 참고(이전 지표)",
              f"- 추종 오차: move 녹화에서 원본 대비 RMS(px). 지연 보정 = 필터 출력을 지연만큼 앞당겨 비교"
              + ("" if mm else " (mm는 --mm-per-unit을 주면 표시)"), "",
              "## 필터별 최적값", "",
-             "| 필터 | 파라미터 | 빠른 떨림 감소 | 지연(ms) | 5mm 반영 | 추종 오차(px) | 추종 오차, 지연 보정(px) | 정지 떨림 감소(참고) | 판정 |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| 필터 | 파라미터 | 빠른 떨림 감소 | 지연(ms) | 5mm 반영 | 느린 이동 반영 | 추종 오차(px) | 추종 오차, 지연 보정(px) | 정지 떨림 감소(참고) | 판정 |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     best = {}
     for name in GRID:
         cand = [r for r in rows if r["filter"] == name and r["eligible"]]
@@ -315,9 +342,17 @@ def main():
             best[name] = max(cand, key=lambda r: r["hf_reduction"])
             lines.append(fmt(best[name]))
         else:
-            lines.append(f"| {name} | (조건을 만족하는 조합 없음) | | | | | | | ❌ |")
+            lines.append(f"| {name} | (조건을 만족하는 조합 없음) | | | | | | | | ❌ |")
     chosen = max(best.values(), key=lambda r: r["hf_reduction"]) if best else None
     lines += ["", f"**선정:** {chosen['filter']} {chosen['params']}" if chosen else "**선정:** 조건을 만족하는 조합 없음"]
+    # 같은 목표(빠른 떨림 70% 이상)를 지연을 가장 적게 쓰고 달성하는 조합. 떨림 감소 최대와 달리 조작감(지연·추종 오차) 쪽
+    lines += ["", f"## 모든 목표를 만족하는 조합 중 지연 최소", "",
+              "| 필터 | 파라미터 | 빠른 떨림 감소 | 지연(ms) | 5mm 반영 | 느린 이동 반영 | 추종 오차(px) | 추종 오차, 지연 보정(px) | 정지 떨림 감소(참고) | 판정 |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+    for name in GRID:
+        cand = [r for r in rows if r["filter"] == name and r["pass"]]
+        if cand:
+            lines.append(fmt(min(cand, key=lambda r: (r["latency_ms"], -r["hf_reduction"]))))
     # 최적값이 탐색 범위 끝에 걸리면 범위 밖에 더 좋은 값이 있을 수 있다
     for name, r in best.items():
         for k, v in r["params"].items():
@@ -337,7 +372,7 @@ def plot(args, still, move, fine, chosen, best, px):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    colors = {"ma": "tab:blue", "deadzone": "tab:orange", "oneeuro": "tab:green"}
+    colors = {"ma": "tab:blue", "deadzone": "tab:orange", "oneeuro": "tab:green", "stateaware": "tab:red"}
     fig, axes = plt.subplots(3, 1, figsize=(11, 10))
     # 한글 글꼴이 없는 환경에서도 깨지지 않게 그래프 글자는 영어로
     for ax, (title, data) in zip(axes, (("still: x", still), ("move: x", move), ("fine (5mm steps): x", fine))):
