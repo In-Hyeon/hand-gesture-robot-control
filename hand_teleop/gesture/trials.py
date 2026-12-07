@@ -59,7 +59,8 @@ def build_plan(blocks=("nonop", "intent"), reps_intent=10, reps_height=5, reps_n
                 plan += [Trial("activate", "두 손을 보이고 왼손 샤카로 켜기", "idle", INTENT_S, "intent"),
                          Trial("stop", "왼손 샤카로 끄기", "armed", INTENT_S, "intent")]
             for _ in range(reps_intent):
-                plan += [Trial("pinch_close", "왼손 엄지·검지를 붙여 잡기", "armed", INTENT_S, "intent"),
+                # pinch는 누르는 버튼이 아니라 상태: 붙인 동안 CLOSE, 벌리면 OPEN. 톡 치면(5프레임 미만) 안 바뀐다
+                plan += [Trial("pinch_close", "왼손 엄지·검지를 붙여 잡기 (다음 지시까지 붙인 채로)", "armed", INTENT_S, "intent"),
                          Trial("pinch_open", "왼손 엄지·검지를 벌려 놓기", "armed", INTENT_S, "intent")]
             plan += [Trial("height", "왼손 V자로 높이 모드 (확인되면 내리기)", "armed", INTENT_S, "intent")
                      for _ in range(reps_height)]

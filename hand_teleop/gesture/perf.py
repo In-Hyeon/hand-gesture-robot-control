@@ -1,13 +1,12 @@
 """처리 속도 집계 (gesture_preview.py --log 옆 *_perf.csv): FPS, 손 인식 시간, 제스처 판별 시간.
 
-_perf.csv는 FPS가 낮아 프레임 로그에 안 남긴 프레임까지 모든 프레임을 한 줄씩 남긴다
-(t, fps, track_ms, gesture_ms, recorded). 프레임 간격이 GAP_S보다 길면(카메라 멈춤·창 끌기 등)
-그 간격은 FPS 계산에서 뺀다. ROS·OpenCV 없이 돌아서 단위 테스트한다.
+_perf.csv는 프레임마다 한 줄(t, fps, track_ms, gesture_ms). 프레임 간격이 GAP_S보다 길면
+(카메라 멈춤·창 끌기 등) 그 간격은 FPS 계산에서 뺀다. ROS·OpenCV 없이 돌아서 단위 테스트한다.
 """
 from __future__ import annotations
 
 GAP_S = 0.5        # 이보다 긴 프레임 간격은 끊김으로 보고 뺀다
-TARGET_FPS = 25.0  # 이 FPS 이하 프레임은 프레임 로그에 기록하지 않는다 (미리보기 --min-fps 기본값)
+TARGET_FPS = 25.0  # 이 FPS를 넘긴 프레임 간격 비율을 본다 (목표 30 FPS)
 
 
 def percentile(xs, q):

@@ -8,7 +8,7 @@
 skip(건너뜀·시작 상태 어긋남)은 분모에서 뺀다. 참여자 ID가 비어 있으면 파일 이름을 쓴다.
 
 처리 속도: X_trials.csv 옆의 X_perf.csv(모든 프레임)를 찾아 참여자별 FPS·손 인식·제스처 판별 시간 표를 붙인다.
-_perf.csv가 없는 예전 기록은 프레임 로그 X.csv의 t로 FPS만 낸다(FPS가 낮아 안 남긴 프레임이 빠져 높게 나옴).
+_perf.csv가 없는 기록은 프레임 로그 X.csv의 t로 FPS만 낸다.
 """
 import argparse
 import csv
@@ -77,7 +77,7 @@ def perf_table(paths, rows):
         if s["fps"] is None:
             continue
         found += 1
-        note = "" if full else " (기록된 프레임만)"
+        note = "" if full else " (프레임 로그)"
         lines.append(f"| {who.get(tp, Path(tp).stem)} | {src.name}{note} | {s['frames']} | {s['fps']:.1f} | "
                      f"{s['fps_p5']:.1f} | {s['above'] * 100:.0f}% | {fmt_ms(s['track_ms'], 1)} | "
                      f"{fmt_ms(s['gesture_ms'], 2)} |")
