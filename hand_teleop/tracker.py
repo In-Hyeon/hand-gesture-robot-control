@@ -102,10 +102,6 @@ class HandTracker:
         self.label_frames = 10
         self._tracks: list[dict] = []   # {"x", "y", "labels": deque, "missed"}
 
-    def reset(self):
-        """추적 대상을 잊는다."""
-        self.prev = None
-
     def follow(self, hand: Hand):
         """다음 프레임부터 이 손을 추적한다(위치 연속성 기준점). 양손 방식에서 명령 손이 샤카를 하면
         다른 손(self.others나 self.hands 중 하나)을 넘겨 조작 손으로 정한다. ResumeGuard.arm()과 같이 부른다."""
