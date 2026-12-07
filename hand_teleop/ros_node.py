@@ -7,10 +7,11 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
     .venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move
 
 제스처 판별 (hand_teleop/gesture, 양손 방식, gestures 파라미터 기본 true):
-- 명령 손(조작 손이 아닌 손) 제스처로 mode·gripper를 정한다. 조작 손은 위치만 맡는다.
-  샤카 0.5초 = 활성화(대기 중, 두 손이 보일 때 샤카가 아닌 손이 조작 손) / 정지(조작 중),
-  V자 = HEIGHT(하는 동안), 엄지·검지 모으기(pinch) = 그리퍼 CLOSE, 벌리기 = OPEN(5프레임 연속일 때만).
-  바뀌는 중·정지 후보는 HOLD. -p gripper_gesture:=fist_palm이면 주먹 = CLOSE, 손바닥 = OPEN.
+- 명령 손(조작 손이 아닌 손) 제스처로 mode를 정한다. 샤카 0.5초 = 활성화(대기 중, 두 손이 보일 때 샤카가 아닌 손이
+  조작 손) / 정지(조작 중), V자 = HEIGHT(하는 동안).
+- 조작 손은 위치 + 그리퍼: 엄지·검지 모으기(pinch) = CLOSE, 벌리기 = OPEN(5프레임 연속일 때만).
+  -p gripper_hand:=command면 예전처럼 명령 손 pinch. -p gripper_gesture:=fist_palm이면 명령 손 주먹 = CLOSE, 손바닥 = OPEN.
+  그리퍼가 바뀌는 중·정지 후보는 HOLD.
 - 손 소실·튐·겹침·유예는 아래 ResumeGuard 결과를 그대로 따른다(IDLE/HOLD면 제스처와 상관없이 그 값).
   HOLD·IDLE 동안 gripper는 직전 값 고정.
 - -p gestures:=false면 이전 임시 동작: 무장 중 손이 보이면 `mode_when_tracking` 값, gripper는 항상 OPEN.
@@ -89,6 +90,7 @@ class HandStateNode(Node):
         self.mode_tracking = MODES[mode_name]
         self.use_gestures = p("gestures", True).value
         gcfg = GestureConfig(gripper_gesture=p("gripper_gesture", "pinch").value,  # pinch | fist_palm
+                             gripper_hand=p("gripper_hand", "control").value,  # control | command (pinch를 볼 손)
                              pinch_close=p("pinch_close", 0.22).value,
                              pinch_open=p("pinch_open", 0.30).value)
         self.gestures = TwoHandGestures(aspect=self.width / self.height, cfg=gcfg)  # 실제 프레임 크기로 step()에서 갱신

@@ -3,16 +3,17 @@
 ROS 없는 순수 Python (팀 규칙: rclpy는 ros_node.py에서만).
 
 역할 나누기 (팀 README "양손 방식"):
-- 명령 손: 제스처 전부. 샤카 0.5초 = 활성화(대기 중) / 정지(조작 중), V자 = 높이 모드,
-  그리퍼 = 엄지·검지 pinch(기본, 모으면 CLOSE·벌리면 OPEN) 또는 주먹·손바닥(gripper_gesture="fist_palm").
+- 명령 손: 샤카 0.5초 = 활성화(대기 중) / 정지(조작 중), V자 = 높이 모드.
   활성화 뒤에는 내려도 된다(모드는 MOVE, 그리퍼는 마지막 목표 유지).
+- 조작 손: 위치 + 그리퍼(엄지·검지 pinch, 모으면 CLOSE·벌리면 OPEN. 12/8 팀 합의, 이전엔 명령 손).
+  gripper_hand="command"면 예전처럼 명령 손 pinch. gripper_gesture="fist_palm"(주먹·손바닥)은 항상 명령 손.
 
 pinch 판별은 원준 님 저장소 p_silmu의 `omx_teleop.input_processing.hand_features`·`DwellHysteresis`와 같은 식:
 비율 = 엄지끝(4)~검지끝(8) 거리 / 손목(0)~중지 뿌리(9) 거리 (픽셀 기준, 가로세로 비율 보정),
 0.22 미만이면 CLOSE, 0.30 초과면 OPEN, 그 사이는 직전 값 유지(히스테리시스). 확정은 원본의 0.08초 대신
-팀 요구사항 5프레임 연속. V자·샤카를 하는 동안과 그만둔 뒤 0.7초(pinch_settle_s: 손가락이 말리며 엄지·검지가
-잠깐 닿는 구간)는 그리퍼를 바꾸지 않는다.
-- 조작 손: 위치만. 제스처를 보지 않는다(손모양이 바뀌어도 아무 일 없음).
+팀 요구사항 5프레임 연속. 바뀌는 중(확정 전)은 HOLD로 위치를 고정한다.
+명령 손 pinch일 때만: V자·샤카를 하는 동안과 그만둔 뒤 0.7초(pinch_settle_s: 손가락이 말리며 엄지·검지가
+잠깐 닿는 구간)는 그리퍼를 바꾸지 않는다. 조작 손 pinch에는 필요 없다(조작 손은 V자·샤카를 하지 않음).
 
 손 소실·튐·겹침·짧은 끊김 유예는 팀 `ResumeGuard`·`tracker` 한 곳에만 있다(12/2 인현 님 요청). 여기서는
 ResumeGuard 결과(operate / hold / idle)를 받아 mode만 정한다.
@@ -84,7 +85,8 @@ class GestureConfig:
     gripper_gesture: str = "pinch"  # "pinch"(원준 님 p_silmu 방식) | "fist_palm"(roles의 gripper_open/close)
     pinch_close: float = 0.22       # p_silmu hand_control.yaml pinch_close_ratio
     pinch_open: float = 0.30        # p_silmu hand_control.yaml pinch_open_ratio
-    pinch_settle_s: float = 0.7     # 명령 손이 V자·샤카를 그만둔 뒤 이만큼은 pinch를 안 본다. V자를 내리며 손가락이
+    gripper_hand: str = "control"   # pinch를 볼 손: "control"(조작 손, 12/8 팀 합의) | "command"(명령 손, 이전 방식)
+    pinch_settle_s: float = 0.7     # (gripper_hand="command"일 때만) 명령 손이 V자·샤카를 그만둔 뒤 이만큼은 pinch를 안 본다. V자를 내리며 손가락이
                                     # 말리는 중 엄지·검지가 잠깐 닿아 CLOSE가 되지 않게 (웹캠 시험: 0.51초에 닿음, 0.7초면 사라짐)
 
     def __post_init__(self):
@@ -92,6 +94,8 @@ class GestureConfig:
             self.roles = default_roles()
         if self.gripper_gesture not in ("pinch", "fist_palm"):
             raise ValueError(f"gripper_gesture must be 'pinch' or 'fist_palm', got {self.gripper_gesture!r}")
+        if self.gripper_hand not in ("control", "command"):
+            raise ValueError(f"gripper_hand must be 'control' or 'command', got {self.gripper_hand!r}")
         if not 0 < self.pinch_close < self.pinch_open:
             raise ValueError("pinch_close < pinch_open 이어야 한다")
         if self.pinch_settle_s < 0:
@@ -107,7 +111,7 @@ class GestureResult:
     command: object = None    # 이번 프레임에 명령 손으로 본 손 (디버그·미리보기)
     gesture: str = ABSENT     # 명령 손 제스처 (디버그·로그)
     confidence: float = 0.0
-    pinch: object = None      # 명령 손 pinch 비율 (pinch 방식에서 판별에 쓴 프레임만, 로그용)
+    pinch: object = None      # pinch 비율 (gripper_hand 쪽 손, (pinch 방식에서 판별에 쓴 프레임만, 로그용)
 
 
 class TwoHandGestures:
@@ -238,7 +242,7 @@ class TwoHandGestures:
                 self._shape_last = t  # 방금까지 샤카 → 손을 푸는 동안 pinch 안 봄
             return res
 
-        # 조작 중 (OPERATE / HOLD): 명령 손 제스처만 본다
+        # 조작 중 (OPERATE / HOLD): 명령 손 제스처 + 조작 손 pinch(gripper_hand="control")
         cmd = self.pick_command(hands, control, side)
         g, conf = self.classify(cmd) if cmd is not None else (ABSENT, 0.0)
         stable = self._stable(g)
@@ -247,9 +251,13 @@ class TwoHandGestures:
         pinch = self.cfg.gripper_gesture == "pinch"
         if g in (roles["height"], roles["clutch"]):
             self._shape_last = t
-        settling = self._shape_last is not None and t - self._shape_last < self.cfg.pinch_settle_s
-        if pinch and cmd is not None and g not in (roles["height"], roles["clutch"]) and not settling:
-            res.pinch = pinch_ratio(cmd.landmarks, self.aspect)  # V자·샤카에서 손을 바꾸는 중(settling)엔 None
+        if pinch and self.cfg.gripper_hand == "control":
+            if control is not None:
+                res.pinch = pinch_ratio(control.landmarks, self.aspect)
+        else:
+            settling = self._shape_last is not None and t - self._shape_last < self.cfg.pinch_settle_s
+            if pinch and cmd is not None and g not in (roles["height"], roles["clutch"]) and not settling:
+                res.pinch = pinch_ratio(cmd.landmarks, self.aspect)  # V자·샤카에서 손을 바꾸는 중(settling)엔 None
         if fired or state == HOLD or holding:
             self._pinch_reset()   # 위치·그리퍼 고정 중에는 pinch 후보도 버린다
         if fired:
