@@ -148,6 +148,11 @@ class SafetyGate:
         self.state = State.RUNNING
         return True
 
+    def deactivate(self):
+        """Return to ready after a normal IDLE without releasing a stop."""
+        if self.state is State.RUNNING:
+            self.state = State.READY
+
     def reset(self):
         if (self.state is not State.STOPPED or not self.feedback_ready
                 or not self.halt_sent or not self._input_valid):

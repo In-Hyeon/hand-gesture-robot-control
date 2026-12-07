@@ -1,7 +1,7 @@
 # hand_to_robot — 명령 생성 노드
 
-`/hand/state`(`hand_teleop_msgs/HandState`) → `/robot/cmd_raw`(`robot_cmd_msgs/RobotCmd`).
-클러치 기준 상대 매핑 + 위치 전용 해석 IK + 관절 `JointTrajectory` 브리지(임시). 담당: 정성수.
+`/hand/state`(`hand_teleop_msgs/HandState`) → `/robot/cmd_raw`(`robot_cmd_msgs/RobotCmd`) → `bridge_node`(SafetyGate) → `JointTrajectory`.
+명령 노드는 클러치 기준 상대 매핑과 위치 전용 해석 IK를 담당한다.
 
 > 로봇 모델(링크 길이·관절 부호·오프셋·한계)과 컨트롤러 토픽은 **임시값**이다. 시뮬레이션 연동하면서 교체한다.
 
@@ -32,16 +32,18 @@ ros2 launch hand_to_robot hand_to_robot.launch.py
 ros2 topic echo /hand_to_robot/state
 ros2 topic echo /robot/cmd_raw --field target_xyz
 
-# (B) 실제 인식 노드와 연동 (시뮬레이션 시험: auto_resume 필수)
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move -p auto_resume:=true
+# (B) 실제 인식 노드와 연동
+.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move
 ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false
 
-# (C) 시뮬레이션 로봇과 연결 (/joint_states 필요, 브리지 실행)
+# (C) 시뮬레이션 로봇과 연결 (/joint_states, /robot_description, 팔 제어기 필요)
 ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false robot:=true
 ```
 가짜 인식 노드와 실제 인식 노드를 같이 켜면 둘 다 `/hand/state` 로 발행해서 섞인다. (B)에서는 `fake:=false`.
 
 ROS 없이 확인: `cd hand_to_robot && python3 -m unittest discover -s test -v`, `python3 tools/offline_sim.py`
+
+브리지 정지·재시작과 안전 패널 사용법은 [안전 제어 문서](../docs/safety.md#팀-브리지에서-안전-제어)를 참조한다.
 
 ## 상태 (`/hand_to_robot/state`)
 `WAIT_JOINT_STATE`(로봇 현재 자세 모름) / `TIMEOUT`(0.2초 끊김) / `IDLE` / `HOLD` / `GRIPPER_LOCK` / `TRACKING`
@@ -63,7 +65,7 @@ ROS 없이 확인: `cd hand_to_robot && python3 -m unittest discover -s test -v`
 - 단위 테스트 24개 (ROS 없이): 팀 규칙(0.2초, confidence 미사용, HOLD→MOVE 기준점 재설정, 모드 전환, 그리퍼 잠금, 속도·작업 공간 제한)
 - 가짜 시나리오 24초 연속 시험: 작업 공간·속도 제한 위반 없음 (`tools/offline_sim.png`)
 - ROS 노드: 가짜 rclpy 로 동작 흐름 확인. 실제 ROS 2 Jazzy 에서의 빌드·실행은 PR 올린 뒤 확인 필요
-- 미구현: 그리퍼 구동(브리지), 안전 감시 노드 연동, 실제 로봇/Gazebo 연동
+- 후속 작업: 브리지의 그리퍼 구동, 팀 모델의 실제 로봇/Gazebo 연동
 
 ## 알려진 한계
 - 6자유도 자세 제어 없음(위치만, 말단 기울기 고정)

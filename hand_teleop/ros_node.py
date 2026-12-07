@@ -55,6 +55,7 @@ import rclpy
 from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import Header
 from std_srvs.srv import Trigger
 
 from hand_teleop_msgs.msg import HandState
@@ -131,6 +132,7 @@ class HandStateNode(Node):
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
         self.pub = self.create_publisher(HandState, "/hand/state", qos)
+        self.activation_pub = self.create_publisher(Header, "/hand/activated", qos)
         self.raw_pub = self.create_publisher(PointStamped, "/hand/raw", qos)
 
         self.cap = open_camera(self.cam, self.width, self.height, self.fps_req)
@@ -187,9 +189,14 @@ class HandStateNode(Node):
     def on_activate(self, request, response):
         """/hand/activate (std_srvs/Trigger). 손이 보일 때만 무장. 다음 프레임부터 조작 모드가 나간다."""
         response.success = self.activate(self.hand_last)
+        if response.success:
+            self.publish_activation()
         response.message = "armed" if response.success else "no hand: show your hand first"
         self.get_logger().info(f"/hand/activate: {response.message}")
         return response
+
+    def publish_activation(self):
+        self.activation_pub.publish(Header(stamp=self.get_clock().now().to_msg()))
 
     def step(self) -> bool:
         ok, frame = self.cap.read()
@@ -339,6 +346,8 @@ class HandStateNode(Node):
         # 활성화·정지는 발행 뒤에 반영한다(다음 프레임부터 적용, activate() 설명 참고)
         if g is not None and g.activate is not None:
             ok = self.activate(g.activate)
+            if ok:
+                self.publish_activation()
             side = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
             self.get_logger().info(f"shaka 0.5s: {f'armed (two-hand), control hand {side}' if ok else 'failed'}")
         elif g is not None and g.stop and self.guard.armed:

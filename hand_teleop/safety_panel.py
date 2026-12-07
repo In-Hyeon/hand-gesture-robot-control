@@ -13,6 +13,9 @@ STATE_LABELS = {"READY": "조종 대기", "RUNNING": "조종 활성화됨", "STO
 FAULT_LABELS = {
     "OPERATOR_STOP": "사용자가 정지함",
     "HAND_INPUT_TIMEOUT": "카메라 입력 연결이 끊김",
+    "COMMAND_INPUT_TIMEOUT": "명령 생성 노드 연결이 끊김",
+    "HAND_CLOCK_RESET": "손 인식 메시지 시각이 초기화됨",
+    "HOLD_DISPATCH_FAILED": "자세 유지 명령을 보내지 못함",
     "JOINT_FEEDBACK_TIMEOUT": "관절 상태 수신이 끊김",
     "JOINT_CLOCK_RESET": "관절 상태 시각이 초기화됨",
     "STALE_JOINT_FEEDBACK": "오래된 관절 상태가 들어옴",
@@ -77,10 +80,12 @@ def main():
         stop_client = node.create_client(Trigger, namespace + "/stop")
         reset_client = node.create_client(Trigger, namespace + "/reset")
         gazebo_demo = node.declare_parameter("gazebo_demo", False).value
-        if gazebo_demo:
+        hand_start = node.declare_parameter("hand_start", False).value
+        if gazebo_demo or hand_start:
             hand_client = node.create_client(Trigger, "/hand/activate")
-            control_client = node.create_client(Trigger, "/safety_mock/activate")
             feedback.set("카메라에 한 손을 보여준 뒤 ‘조종 시작’을 누르세요.")
+        if gazebo_demo:
+            control_client = node.create_client(Trigger, "/safety_mock/activate")
         controller_state = None
         start_request = 0
 
@@ -140,7 +145,7 @@ def main():
                 feedback.set("먼저 ‘정지 해제’를 누르세요." if controller_state == "STOPPED"
                              else "제어기 연결을 기다리는 중입니다.")
                 return
-            if not control_client.service_is_ready():
+            if gazebo_demo and not control_client.service_is_ready():
                 feedback.set("가제보 제어기에 연결할 수 없습니다.")
                 return
             start_request += 1
@@ -156,6 +161,8 @@ def main():
                     return
                 if not response.success:
                     feedback.set("카메라에 한 손을 보여준 뒤 ‘조종 시작’을 누르세요.")
+                elif not gazebo_demo:
+                    feedback.set("손 인식이 활성화됐습니다. 제어기 상태를 확인하세요.")
                 elif controller_state == "RUNNING":
                     feedback.set(started)
                 elif controller_state == "READY":
@@ -171,7 +178,9 @@ def main():
                           "정지가 해제되지 않았습니다. 위의 상태와 카메라 연결을 확인하세요.")
 
         build_panel(window, stop, reset, status, feedback,
-                    start=start if gazebo_demo else None)
+                    start=start if gazebo_demo or hand_start else None)
+        if hand_start and not gazebo_demo:
+            window.title("로봇 안전 제어")
 
         def spin():
             if rclpy.ok():

@@ -9,9 +9,11 @@ from std_srvs.srv import Trigger
 
 
 class SafetyROS:
-    def __init__(self, node, gate, namespace="/robot_safety", *, callback_group=None):
+    def __init__(self, node, gate, namespace="/robot_safety", *, callback_group=None, poll=None, on_reset=None):
         self.node = node
         self.gate = gate
+        self._poll = gate.poll if poll is None else poll
+        self._on_reset = on_reset
         self._last_logged = None
         self.publisher = node.create_publisher(String, namespace + "/status", 1)
         self.stop_service = node.create_service(
@@ -47,6 +49,8 @@ class SafetyROS:
 
     def _reset(self, request, response):
         response.success = self.gate.reset()
+        if response.success and self._on_reset is not None:
+            self._on_reset()
         response.message = ("READY; a new activation is required" if response.success else
                             "RESET refused: require STOPPED, healthy hand input, fresh joint feedback and confirmed halt")
         self.publish_status()
@@ -67,5 +71,5 @@ class SafetyROS:
         })))
 
     def tick(self):
-        self.gate.poll()
+        self._poll()
         self.publish_status()
