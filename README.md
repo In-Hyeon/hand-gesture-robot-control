@@ -1,200 +1,86 @@
-# hand-gesture-robot-control
-손동작 인식 기반 로봇 매니퓰레이터 제어 시스템 (KETI 멘토링 AI P-실무프로젝트)
-Robot manipulator control system driven by real-time hand gesture recognition (KETI-mentored AI P-Project)
+# hand_to_robot — 명령 생성 노드 (Work in Progress)
+# 해당 작업은 12/07 아침에 PR들이 Merge 된 시점을 기준으로 진행되었다.
+`/hand/state`(`hand_teleop_msgs/HandState`) → `/robot/cmd_raw`(`robot_cmd_msgs/RobotCmd`).
+클러치 기준 상대 매핑 + 위치 전용 해석 IK + 관절 `JointTrajectory` 브리지(임시). 담당: 정성수.
 
-웹캠 하나로 손 위치와 손가락 동작을 인식해 소형 로봇팔(ROBOTIS OMX-AI, 5자유도 + 그리퍼)의 끝단 이동과 집게를 제어한다.
-목표는 저가 웹캠으로도 안정적으로 조작할 수 있게 만드는 것이다.
+> 로봇 모델은 omx_f URDF 기준값이다(Gazebo/실물 `/joint_states` 대조 전). 컨트롤러 토픽·그리퍼는 로봇 구성 확정 후 반영한다.
 
-## 시스템 구조
-```
-웹캠 → 손 추적(MediaPipe 랜드마크 21개) → 떨림 필터 → /hand/state ─┬→ 명령 생성(IK) → 로봇 제어 인터페이스 → OMX-AI
-        └──────────── 인식부 (ROS 2 노드) ────────────┘          └─ 안전 감시          (시뮬레이션: Gazebo)
-```
-- 인식부와 제어부는 **`/hand/state` 메시지 하나로만 연결한다.** 이 형식만 맞추면 두 파트를 따로 개발하고 테스트할 수 있다.
-- 조작은 클러치 방식이다. 활성화 제스처를 취한 순간의 손 위치를 기준으로, 손을 움직인 만큼 로봇이 움직인다(상대 매핑).
-- 단일 웹캠은 깊이를 알 수 없으므로 화면 좌우·상하는 로봇 평면 이동, 높이는 높이 모드에서만 조절한다.
-- 판단이 애매하면 정지한다. 손을 놓치거나 신뢰도가 떨어지면 일시정지하고, 다시 움직이려면 클러치 제스처나 버튼이 필요하다. 조작 중 1~2프레임 짧게 놓친 것은 위치를 고정(HOLD)하고 같은 손이 다시 잡히면 이어서 움직인다.
-
-## 저장소 구성
-```
-hand_teleop_msgs/        /hand/state 메시지 정의 (ROS 2 패키지)
-  msg/HandState.msg        필드 정의
-  README.md                인식부·제어부 역할 분담, 좌표 규칙, 모드 전이
-hand_teleop/             인식부 Python 코드
-  tracker.py               손 좌표 모듈 (ROS 없는 순수 Python)
-  filters.py               떨림 필터: 이동평균, 데드존, One Euro (같은 입력에 바꿔 끼우는 구조)
-  camera.py                웹캠 열기 (노드와 도구가 같은 설정 사용)
-  clutch.py                재개 보호: 손 소실·튐 뒤에는 활성화 전까지 조작 모드를 내지 않음, 짧은 끊김 유예
-  ros_node.py              인식 노드: 웹캠 → tracker → 필터 → /hand/state 발행
-  gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·gripper, 활성화·정지)
-tests/                     제스처 판별 테스트 (ROS·웹캠 불필요, python -m pytest -q tests)
-tools/
-  check_env.py             웹캠 + MediaPipe 동작과 FPS 점검
-  capture.py               필터 비교 화면, 원본 좌표 CSV 녹화 (ROS 없이)
-  compare_filters.py       녹화 CSV로 필터·파라미터 오프라인 비교 (떨림 감소율, 지연, 5mm 반영률)
-  mp_smoothing_check.py    MediaPipe VIDEO 모드와 IMAGE 모드의 정지 떨림 비교 (내부 보정 여부 확인)
-  setup_ros_jazzy.sh       ROS 2 Jazzy, rosbag2, .venv-ros, MediaPipe 모델 설치
-models/                  MediaPipe 모델 (설치 스크립트가 받음, git 제외)
-```
-
-| 구분 | 사용 |
+## 팀 규칙 반영 (hand_teleop_msgs/README.md v0.1.2)
+| 규칙 | 구현 |
 |---|---|
-| 언어 | Python 3 (인식부), ROS 2 IDL (`.msg`), Bash (설치) |
-| 라이브러리 | MediaPipe 1.2 (Tasks API `HandLandmarker`), OpenCV 4.11, NumPy 1.26, rclpy |
-| 환경 | Ubuntu 24.04, ROS 2 Jazzy |
+| 입력 끊김 0.2초 = 인식부 고장 | `timeout_s: 0.2`. 끊기면 `TIMEOUT`(hold), 복구되면 MOVE 진입 때 기준점 재설정 |
+| `confidence`는 정지 판단에 쓰지 않는다 | 필드를 읽지 않음 (`HandInput` 에 없음) |
+| IDLE/HOLD → MOVE/HEIGHT, MOVE ↔ HEIGHT 에서 (손 x,y, 로봇 위치)를 새 기준점으로 | `generator.py` 의 latch. 짧은 끊김 유예(`hand_detected=false` + HOLD) 뒤 MOVE 복귀도 같은 경로 |
+| `hand_detected=false` 의 x,y 는 쓰지 않는다 | MOVE/HEIGHT 여도 `hand_detected=false` 면 HOLD 로 처리 |
+| IDLE/HOLD 에서도 현재 위치 유지 명령을 30Hz 로 계속 발행 | `RobotCmd.hold=true` 로 매 틱 발행 |
+| HEIGHT: y 변화량만, x 무시 | 구현 + 테스트 |
+| 그리퍼는 목표 상태를 모드와 상관없이 따름 (HOLD 중 값은 인식부가 고정) | 그대로 사용. 전환 직후 `gripper_lock_s`(0.6) 동안 위치 고정, 해제 후 기준점 재설정 |
+| x,y 는 좌우 반전하지 않은 원본, 두 축 모두 영상 너비로 정규화 | `mirror_x: true` 로 사용자 시점으로 뒤집어 사용. `gain_xy` 단위 = m / 영상 너비 |
+| `header.stamp` = 카메라 프레임 획득 시각 | 출력 `RobotCmd.header.stamp` 에 그대로 전달 (종단 지연 = 로봇 반응 시각 - stamp) |
+| QoS Reliable, KeepLast(1) | 구독 QoS 동일 |
 
-## 핵심 설계
-**`/hand/state` (`hand_teleop_msgs/msg/HandState`, v0.1.2)**
-| 필드 | 뜻 |
-|---|---|
-| `header.stamp` | 카메라 프레임을 얻은 시각 (종단 지연 측정 기준) |
-| `hand_detected`, `handedness`, `confidence` | 손 유무, 왼손/오른손, MediaPipe 신뢰도 |
-| `x`, `y` | 떨림 필터를 거친 손 기준점. **두 축 모두 영상 너비로 정규화** |
-| `mode` | IDLE / MOVE / HEIGHT / HOLD (클러치 상태, 인식부가 결정) |
-| `gripper` | OPEN / CLOSE (목표 상태) |
-
-손이 없어도 프레임마다 발행한다. 그래서 메시지가 0.2초 끊기면 "손 없음"이 아니라 "인식부 이상"으로 판단할 수 있다.
-자세한 내용은 [`hand_teleop_msgs/README.md`](hand_teleop_msgs/README.md).
-
-**손 좌표 모듈 (`hand_teleop/tracker.py`)**
-- 위치 기준점은 손목, 검지 MCP, 새끼 MCP 세 점의 평균이다. 손가락을 움직여도 위치가 덜 흔들린다.
-- 손이 여러 개 보이면 추적하던 손과 좌우가 같고 가장 가까운 손을 고른다. 처음에는 신뢰도가 가장 높은 손을 고른다.
-- 좌우 라벨은 MediaPipe 값을 그대로 쓴다. 반전하지 않은 영상을 넣으면 실제 손과 맞는다(실측 확인).
-- 손 좌표와 필터 코어는 ROS 없이 동작하고, `rclpy`는 노드 파일에서만 import한다. ROS 없이도 테스트할 수 있게 하려는 것이다.
-
-**떨림 필터 (`hand_teleop/filters.py`)**
-- 모든 필터가 `update(t, x, y) -> (x, y)`, `reset()` 형태라서 같은 녹화 입력에 바꿔 끼워 비교할 수 있다.
-- `ma`(이동평균): 최근 N프레임 평균. `deadzone`: 반경 안의 움직임은 무시하고, 벗어나면 경계까지만 따라간다(출력이 튀지 않음). `oneeuro`: 느릴 때 강하게, 빠를 때 약하게 거른다(x, y에 같은 차단 주파수를 써서 궤적 모양 유지).
-- 손을 놓치면 필터를 초기화한다. 한 프레임에 `max_jump`보다 멀리 튀면 다른 손으로 넘어간 것으로 보고 그 프레임을 `IDLE`로 낸다(제어부가 기준점을 새로 잡아 로봇이 튀지 않음).
-- 파라미터 기본값은 임시값이다. 녹화 데이터로 비교한 뒤 정한다.
-
-**재개 보호 (`hand_teleop/clutch.py`)**
-- 노드는 시작할 때, 그리고 손을 유예보다 길게 놓치거나 위치가 튀면 "해제" 상태가 된다. 해제 상태에서는 손이 다시 보여도 `IDLE`이다(안전 규칙 "재개는 클러치 또는 버튼으로만").
-- 짧은 끊김 유예: 조작 중 손을 2프레임·0.1초 이하로 놓치면 `hand_detected=false` + `HOLD`로 기다리고, 활성화한 손이 놓친 위치 근처에서 다시 잡히면 그대로 재개한다.
-- 조작 중에는 활성화한 손만 추적한다. 직전 위치 근처의 손을 이어서 추적한다(좌우 라벨은 두 손이 같이 보이면 흔들려서 위치를 먼저 봄). 근처에 손이 없으면 먼 손은 받지 않고 손 소실(유예)로 본다. 반대 손만 보여도 손 소실이다.
-- 손이 보일 때 활성화해야 다시 조작 모드가 나간다. 활성화 제스처가 붙기 전까지는 `/hand/activate` 서비스(`std_srvs/srv/Trigger`)를 쓴다.
-
-**양손 방식 (클러치)**
-- 한 손(명령 손)으로 활성화 제스처를 0.5초 유지하면 **다른 손(조작 손)**을 고정하고 조작을 시작한다. 활성화 뒤 명령 손은 내려도 되고, 정지도 명령 손 제스처로 한다. 조작 손은 위치만 맡는다.
-  - 활성화 순간 조작 손의 손모양이 바뀌지 않아 기준점이 흔들리지 않고, 조작 손이 우연히 활성화 제스처처럼 보여도 클러치가 걸리지 않는다.
-- 조작 손과 명령 손은 좌우 라벨이 아니라 **위치**로 구분한다. 두 손이 보이면 같은 라벨을 받는 프레임이 있기 때문이다(실측 약 6%).
-- **두 손이 겹치거나 교차하면 정지한다.** 이번 프레임의 손이 조작 손 직전 위치와 명령 손 직전 위치 중 어느 쪽에 더 가까운지 0.03(약 19px) 이상 차이 나지 않으면 구분할 수 없다고 보고 **HOLD로 최대 3초 기다리며 좌우 라벨로 조작 손을 다시 확인**한다. 위치로는 재개하지 않는다(짧은 끊김 유예 사이 두 손이 서로를 지나가면 명령 손으로 재개되므로). 조작 손 좌우 라벨을 가진 손이 하나뿐이고, 다른 손과 떨어져 있고, 겹치기 전 명령 손 자리보다 조작 손 자리에 더 가까운 상태가 5프레임 연속이면 재개(HOLD → MOVE), 3초 안에 확인되지 않으면 IDLE(다시 활성화). 조작 손만 사라지고 명령 손이 보일 때는 같은 겹침 대기로 기다린다(가려짐이나 빠른 움직임 중 순간 손실도 같은 방식으로 같은 손을 확인해 재개, 단 이 경우 대기는 `lost_wait_s` 1.2초). 단 직전 위치가 화면 가장자리(0.08) 안이면 화면 밖으로 나간 것으로 보고 일반 손 소실로 처리한다(다시 들어와도 자동 재개 안 됨). 활성화 때 조작 손 좌우는 최근 10프레임 라벨 다수결로 정하고, 두 손이 같은 좌우로 잡히면 활성화하지 않는다. 교차했다 원래 자리로 돌아오면 재개되고, 교차한 채 멈추면 해제된다. 두 손이 떨어져 있을 때 MediaPipe 좌우 라벨은 거의 맞다(두 손 녹화 1622프레임에서 둘 다 뒤바뀐 프레임 0). 두 손이 가까워도 각자 제자리면 정지하지 않는다.
-- 해제 상태에서는 조작 손이 정해지지 않는다(활성화할 때 정해진다).
-- 버튼: 활성화 뒤 명령 손은 자유로우므로 Space(정지)는 명령 손으로 누른다. 실물 시험에서는 진행자가 로봇 전원 옆에서 대기한다.
-- 제스처 판별 쪽에서 쓰는 것 (`ros_node.HandStateNode`):
-  - `self.tracker.hands`: 이번 프레임에 잡힌 손 전체(원본 랜드마크 포함). `self.tracker.others`: 그중 조작 손이 아닌 손
-  - `self.activate(hand)`: `hand`를 조작 손으로 고정하고 무장한다. 명령 손이 활성화 제스처를 하면 다른 손을 넘긴다. `step()` 사이(발행 뒤)에 부른다
-  - `self.guard.disarm("stop gesture")`: 정지 제스처
-  - 손 소실·튐·겹침 처리는 `ResumeGuard`와 `tracker` 한 곳에만 있다. 제스처 쪽에 따로 두지 않는다
-
-**제스처 판별 (`hand_teleop/gesture/`)**
-- 명령 손(조작 손이 아닌 손)의 제스처만 본다. 조작 손은 위치만 맡으므로 손모양이 바뀌어도 아무 일 없다.
-
-| 명령 손 제스처 | 대기(IDLE) | 조작 중 |
-|---|---|---|
-| 샤카 0.5초 (엄지·새끼만 펴기) | 두 손이 보일 때 **샤카가 아닌 손을 조작 손으로 활성화** | **정지** (`guard.disarm`). 0.5초 확정 전에도 `HOLD` |
-| V자 | - | 하는 동안 `HEIGHT`, 5프레임 연속 V자가 아니면(내려도) `MOVE` |
-| 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (5프레임 연속일 때만). 바뀌는 중에는 `HOLD` |
-
-- 샤카로 전환한 뒤에는 손을 풀었다가 다시 해야 다음 전환이 된다(활성화 직후 샤카를 계속 쥐고 있으면 `HOLD`, 풀면 `MOVE`).
-- `ResumeGuard`가 `HOLD`·`IDLE`이면 제스처와 상관없이 그 값이고, 그동안 `gripper`는 직전 값으로 고정된다.
-- 판별은 규칙 기반(손가락 관절 각도)이고, 랜드마크 x만 뒤집어 판별한다(규칙을 거울 영상으로 만들었기 때문). `/hand/state`의 x·y는 그대로다.
-- 그리퍼 pinch는 원준 님 저장소(p_silmu)의 `hand_features`·`DwellHysteresis`와 같은 식이다: 엄지끝~검지끝 거리 / 손목~중지 뿌리 거리가 0.22 미만이면 `CLOSE`, 0.30 초과면 `OPEN`, 그 사이는 직전 값 유지. 확정은 5프레임 연속. V자·샤카 중과 그만둔 뒤 0.7초(`pinch_settle_s`)는 그리퍼를 바꾸지 않는다.
-- 그리퍼 기본은 pinch(12/2 팀 결정 기준). 주먹/손바닥으로 바꾸려면 `-p gripper_gesture:=fist_palm` (역할표 `team_bridge.default_roles()`).
-- 재시작은 샤카 또는 `/hand/activate`("조종 시작" 버튼), Space는 정지 전용(12/5 결정).
-- 제어부: 그리퍼가 바뀌는 중·정지 후보(샤카 0.5초 전)에는 `HOLD`가 나가고, 확정되면 `HOLD → MOVE`라 기준점을 다시 잡으면 된다.
-- 테스트: `python -m pytest -q tests` (ROS·웹캠 없이 가짜 손으로 양손 시나리오)
-
-## 설치와 실행 (Ubuntu 24.04)
+## 빌드와 실행
 ```bash
-# 1. ROS 2 Jazzy, rosbag2, .venv-ros(rclpy + MediaPipe), 모델 설치
-bash tools/setup_ros_jazzy.sh
-
-# 2. 메시지 패키지 빌드
-source /opt/ros/jazzy/setup.bash
-colcon build --packages-select hand_teleop_msgs
+# ~/ros2_ws/src 에 세 패키지를 연결 (hand_teleop_msgs 는 기존 그대로)
+cd ~/ros2_ws/src
+ln -s <저장소 경로>/hand_teleop_msgs <저장소 경로>/robot_cmd_msgs <저장소 경로>/hand_to_robot .
+cd ~/ros2_ws && colcon build --packages-select hand_teleop_msgs robot_cmd_msgs hand_to_robot
 source install/setup.bash
 
-# 3. 인식 노드 실행 (Ctrl+C로 종료하면 평균 FPS 출력)
-.venv-ros/bin/python -m hand_teleop.ros_node
-# 제스처 없이 제어부 연동 시험: 활성화 후 손이 보이면 mode=MOVE로 발행
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p gestures:=false -p mode_when_tracking:=move
-ros2 service call /hand/activate std_srvs/srv/Trigger   # 손을 보인 상태에서 활성화 (손을 놓치면 다시 호출)
-# 시뮬레이션에서 매번 활성화하기 번거로우면 (실물에서는 쓰지 않음)
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p gestures:=false -p mode_when_tracking:=move -p auto_resume:=true
+# (A) 인식 노드 없이: 가짜 /hand/state 로 시험 (로봇 없음)
+ros2 launch hand_to_robot hand_to_robot.launch.py
+ros2 topic echo /hand_to_robot/state
+ros2 topic echo /robot/cmd_raw --field target_xyz
 
-# 4. 다른 터미널에서 확인
-ros2 topic echo /hand/state
+# (B) 실제 인식 노드와 연동 (시뮬레이션 시험: auto_resume 필수)
+.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move -p auto_resume:=true
+ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false
+
+# (C) 시뮬레이션 로봇과 연결 (/joint_states 필요, 브리지 실행)
+ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false robot:=true
 ```
+가짜 인식 노드와 실제 인식 노드를 같이 켜면 둘 다 `/hand/state` 로 발행해서 섞인다. (B)에서는 `fake:=false`.
 
-노드 파라미터
-| 파라미터 | 기본값 | 뜻 |
+ROS 없이 확인: `cd hand_to_robot && python3 -m unittest discover -s test -v`, `python3 tools/offline_sim.py`
+
+## 상태 (`/hand_to_robot/state`)
+`WAIT_JOINT_STATE`(로봇 현재 자세 모름) / `TIMEOUT`(0.2초 끊김) / `IDLE` / `HOLD` / `GRIPPER_LOCK` / `TRACKING`
+
+## 로봇 모델 (omx_f URDF 기준)
+`core/kinematics.py` 의 기본값은 `open_manipulator_description` 의 omx_f URDF 에서 가져왔다.
+| 항목 | 값 | 출처 |
 |---|---|---|
-| `cam`, `width`, `height`, `fps` | 0, 640, 480, 30 | 웹캠 번호와 요청 해상도·FPS (실제 적용값은 시작 로그에 출력) |
-| `min_confidence` | 0.5 | MediaPipe 손 검출·존재·추적 임계값. 이보다 낮으면 손 없음(`IDLE`) |
-| `gestures` | true | 제스처 판별(양손 방식)로 mode·gripper를 정한다. false면 아래 `mode_when_tracking` 임시 동작, gripper는 항상 OPEN |
-| `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 주먹/손바닥 |
-| `pinch_close`, `pinch_open` | 0.22, 0.30 | pinch 비율(엄지끝~검지끝 / 손목~중지 뿌리)이 이보다 작으면 CLOSE, 크면 OPEN |
-| `mode_when_tracking` | idle | `gestures:=false`일 때 활성화 상태에서 손이 보이면 낼 mode (idle / move / height / hold) |
-| `overlap_frames` | 5 | 두 손 겹침 뒤 조작 손을 좌우 라벨로 확인할 연속 프레임 수. 0이면 겹치는 즉시 IDLE |
-| `overlap_s` | 3.0 | 겹침 대기 최대 시간(초). 넘으면 IDLE |
-| `overlap_near` | 1.0 | 조작 손만 사라졌을 때 겹침 대기로 볼 최대 거리(직전 조작 손 ↔ 명령 손). 1.0이면 사실상 거리 조건 없음(화면 안 순간 손실도 대기). 줄이면 멀리서 놓친 손은 일반 손 소실 |
-| `lost_wait_s` | 1.2 | 겹침 없이 조작 손만 놓쳤을 때(다른 손은 보임)의 대기 최대 시간(초). 빠른 움직임 중 순간 손실(1초 안에 다시 잡힘)은 재개, 화면 밖으로 뺐다 다시 넣으면(더 오래 걸림) IDLE |
-| `edge_margin` | 0.08 | 화면 가장자리 폭. 조작 손이 여기서 사라지면 화면 밖 이탈로 보고 겹침 대기를 하지 않음 |
-| `auto_resume` | false | true면 손 소실·튐·겹침 뒤 화면에 손이 하나만 0.5초 보이면 자동 재개 (두 손이 보이면 어느 손인지 몰라 기다림). 정지(`x`·정지 제스처)는 활성화 전까지 유지. 시뮬레이션 시험용, 실물 금지 |
-| `grace_frames` | 2 | 짧은 끊김 유예 프레임 수. 이 이하로 놓치면 `HOLD`로 기다림. 0이면 유예 없음 |
-| `grace_s` | 0.1 | 짧은 끊김 유예 시간(초). 프레임 수와 둘 다 만족해야 유예 |
-| `preview` | false | true면 카메라 미리보기 창(거울 반전, 저장 안 함). 점검·시연용. 창에서 Space = 지금 추적 중인 손으로 활성화, `o` = 양손 활성화 시험(제스처 대신: 누른 뒤 5초 안에 명령 손을 올려 두 손이 0.5초 보이면 먼저 있던 손을 조작 손으로), `x` = 정지 |
-| `speed_warn` | 180 | 미리보기 속도 경고 기준(px/s, 640px 영상 기준). 조작 중 조작 손이 이보다 빠르면 "TOO FAST" 표시. 빠르면 영상이 흐려져 손을 놓치고 HOLD가 된다(12/7 측정: 200px/s 미만 놓침 0, 250px/s부터 놓침). 종료 때 속도 구간별 손 놓침 표를 출력한다 |
-| `filter` | none | none / ma / deadzone / oneeuro. 녹화는 none(원본 좌표)으로 한다 |
-| `ma_window` | 5 | 이동평균 프레임 수 |
-| `deadzone_radius` | 0.003 | 데드존 반경 (정규화 단위) |
-| `oneeuro_min_cutoff`, `oneeuro_beta`, `oneeuro_d_cutoff` | 1.0, 10.0, 1.0 | One Euro 파라미터 |
-| `max_jump` | 0.1 | 한 프레임 최대 이동량 (정규화 단위). 넘으면 그 프레임 `IDLE` + 필터 초기화 |
+| joint1(yaw) 축 위치 | x = -0.01125 m | `omx_f_arm.urdf.xacro` |
+| 어깨(joint2) 높이 | 0.034 + 0.0635 = 0.0975 m | 〃 |
+| 어깨 → 팔꿈치 | 길이 0.12052 m, 영점에서 수평 위 69.86° | joint3 origin (0.0415, 0, 0.11315) |
+| 팔꿈치 → 손목 | 0.162 m (영점에서 수평) | joint4 origin |
+| 손목 → end_effector_link | 0.0287 + 0.09193 = 0.12063 m (y 1.6mm 는 무시) | joint5, end_effector_joint |
+| 합계 도달 거리 | 0.403 m | 제품 사양(약 400mm)과 일치 |
+| 부호/오프셋 | y축 +회전은 링크를 숙인다 → sign -1, offset (+69.86°, -69.86°, 0) | URDF 체인으로 검증 (`UrdfModelTest`) |
+| 말단 기울기 | 수직 하향 (-π/2). 팀 규칙 | |
+| 관절 한계 | joint2 [-1.868, 1.658], joint3 [-1.571, 1.675] rad | 서보 위치 한계(틱)에서 **추정** (ID 11~15 → joint1~5, 2048틱 = 0 rad 가정) |
 
-```bash
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro -p oneeuro_beta:=10.0
-```
+검증: 무작위 자세 FK 가 URDF 체인과 최대 1.6mm(무시한 y 오프셋) 이내로 일치하고, IK 결과를 URDF 체인으로 다시 계산하면 말단이 목표에 닿고 정확히 수직 하향이다. **Gazebo/실물의 `/joint_states` 로는 아직 대조하지 않았다.**
 
-ROS 없이 확인할 때:
-```bash
-.venv-ros/bin/python tools/check_env.py          # 웹캠 + MediaPipe FPS
-.venv-ros/bin/python tools/capture.py            # 필터 비교 화면: 원본(빨강)과 필터 출력(초록), 1~4로 필터 전환 (q 종료)
-.venv-ros/bin/python -m hand_teleop.tracker      # tracker 자체 점검 (카메라 불필요)
-.venv-ros/bin/python -m hand_teleop.filters      # 필터 자체 점검: 같은 가상 입력에 필터 4개 적용 (카메라 불필요)
-.venv-ros/bin/python -m hand_teleop.clutch       # 재개 보호 자체 점검 (카메라 불필요)
-```
+## 작업 공간 (수직 하향 기준)
+`ws_min = (0.10, -0.10, 0.02)`, `ws_max = (0.20, 0.10, 0.12)`, `home = (0.16, 0, 0.10)` — 이 영역 전체(24×24×24 격자)가 도달 가능하다.
+수직 하향이면 높이가 올라갈수록 도달 가능한 x 범위가 줄어든다(y=0 기준 x 최대: z=0.02 → 0.266 m, z=0.10 → 0.241 m, z=0.20 → 0.160 m, z=0.30 → 도달 불가). 물체는 이 영역 안에 놓아야 한다.
 
-## 팔 안전 제어
-
-기존 IK 노드에 연결하는 독립 안전 모듈, ROS 2 정지·리셋 서비스 및 STOP 패널을 제공한다. [안전 제어 문서](docs/safety.md)에 관절 설정, Windows 웹캠으로 Gazebo 팔을 조작하는 방법, IK 노드 연동 예제 및 테스트 절차를 정리했다.
-
-## 필터 비교 (녹화 → 오프라인 비교)
-```bash
-# 1. 구간별 녹화 (원본 좌표만 저장, 영상 저장 안 함). --guide: 화면 가운데에 동작 안내 (처음 3초는 READY)
-.venv-ros/bin/python tools/capture.py --record data/still.csv --secs 23 --guide still   # 손을 가만히
-.venv-ros/bin/python tools/capture.py --record data/move.csv  --secs 23 --guide move    # 좌우·상하로 자연스럽게
-.venv-ros/bin/python tools/capture.py --record data/fine5.csv --secs 33 --guide fine    # 안내 박자에 맞춰 5mm 왕복
-
-# 2. 비교: 필터·파라미터 조합마다 지표 계산 → data/results/summary.md, all.csv, filters.png
-.venv-ros/bin/python tools/compare_filters.py --still data/still.csv --move data/move.csv --fine data/fine5.csv
-```
-| 지표 | 계산 | 목표 |
+## 아직 확인해야 할 임시값
+| 항목 | 현재값 | 확인 방법 |
 |---|---|---|
-| 정지 떨림 감소율 | 1초 창마다 2D 표준편차 평균, 원본 대비 (처음 3초 제외) | 70% 이상 |
-| 빠른 떨림 감소율 (보조) | 0.5초 이동평균을 뺀 나머지(≈2Hz 이상)의 RMS, 원본 대비. 느린 손 흔들림을 뺀 잡음 성분 | 참고 |
-| 필터 추가 지연 | 1ms 격자로 보간한 원본·필터 출력의 상호상관이 최대인 시간차 | 50ms 이내 |
-| 5mm 반영률 | 멈춘 구간 사이 이동량을 원본 이동 방향으로 투영한 비율 | 90% 이상 |
+| 컨트롤러 토픽 | omx_f: `/arm_controller/joint_trajectory` (5관절). omx_f_follower_ai: `/leader/joint_trajectory` 로 리매핑, 6관절(gripper_joint_1 포함) | 사용할 로봇 구성(launch) 확정 |
+| 그리퍼 | omx_f: `gripper_controller` (GripperActionController, 액션 `gripper_cmd`). follower_ai: arm_controller 에 포함 | 위와 같음 |
+| 사용자 축 → 로봇 축 | 사용자 오른쪽 = 로봇 -y, 위 = +x | 실제 배치. 반대면 `rotation` 부호 변경 |
+| 배율 | xy 0.5 m, z 0.4 m (영상 너비 1.0 당) | 연동하며 조정 (요청: gain_xy 는 크게 낮추지 않기) |
+| 그리퍼 잠금 | 0.6 s | 시뮬레이션에서 답답하면 줄인다 |
 
-세 지표 모두 비율·시간이라 영상 좌표 → mm 배율 없이 계산된다. 지연 50ms 이내와 반영률 90% 이상을 만족하는 조합 중 떨림 감소가 가장 큰 것을 고른다.
+## 검증 상태
+- 단위 테스트 29개 (ROS 없이, URDF 체인 FK 대조 포함): 팀 규칙(0.2초, confidence 미사용, HOLD→MOVE 기준점 재설정, 모드 전환, 그리퍼 잠금, 속도·작업 공간 제한)
+- 가짜 시나리오 24초 연속 시험: 작업 공간·속도 제한 위반 없음 (`tools/offline_sim.png`)
+- ROS 노드: 가짜 rclpy 로 동작 흐름 확인. 실제 ROS 2 Jazzy 에서의 빌드·실행은 PR 올린 뒤 확인 필요
+- 미구현: 그리퍼 구동(브리지), 안전 감시 노드 연동, 실제 로봇/Gazebo 연동
 
-## 데이터 규칙
-- 원본 영상은 저장하지 않고 랜드마크 좌표만 남긴다. rosbag2 녹화에도 영상 토픽은 넣지 않는다.
-
-## 진행 상황
-| 상태 | 항목 |
-|---|---|
-| 완료 | `/hand/state` 메시지 v0.1, 손 좌표 모듈, 인식 노드 (640×480에서 약 29.5 FPS, 처리 12~15 ms/프레임), 떨림 필터 3종과 교체 구조 |
-| 진행 중 | rosbag2 녹화와 필터 오프라인 비교 (정지 떨림 감소율, 교차상관 지연, 5mm 미세 이동 반영률), 파라미터 선정 |
-| 진행 중 | 제스처 판별(양손 방식: 샤카 활성화·정지, V자 높이, pinch 그리퍼) 노드 연결, 실측 튜닝 |
-| 예정 | 명령 생성 노드, Gazebo 시뮬레이션, OMX-AI 실물 연동 |
+## 알려진 한계
+- 6자유도 자세 제어 없음(위치만, 말단 기울기 고정). joint5(roll)는 0 고정
+- 작업 공간 클램프로 목표가 가려진 뒤 손을 되돌리면, 기준점 대비 오프셋이 남아 반응이 늦게 느껴질 수 있다
