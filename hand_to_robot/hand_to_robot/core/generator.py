@@ -38,12 +38,13 @@ class GenParams:
     mirror_x: bool = True
     gain_xy: float = 0.5          # [m / 영상 너비(1.0)]. x, y 모두 영상 너비로 정규화되어 있다
     gain_z: float = 0.4
-    ws_min: Tuple[float, float, float] = (0.10, -0.20, 0.03)   # [m] 소프트 작업 공간 (하드 제한은 안전 노드)
-    ws_max: Tuple[float, float, float] = (0.30, 0.20, 0.30)
+    # 그리퍼 수직 하향 + omx_f URDF 모델 기준으로 영역 전체(24x24x24 격자)가 도달 가능한 값
+    ws_min: Tuple[float, float, float] = (0.10, -0.10, 0.02)   # [m] 소프트 작업 공간 (하드 제한은 안전 노드)
+    ws_max: Tuple[float, float, float] = (0.20, 0.10, 0.12)
     max_speed: float = 0.10       # [m/s] 말단 최대 속도
     max_joint_speed: float = 1.0  # [rad/s]
     timeout_s: float = 0.2        # 팀 규칙: 0.2초 동안 메시지가 없으면 인식부 고장
-    home_xyz: Tuple[float, float, float] = (0.20, 0.0, 0.15)
+    home_xyz: Tuple[float, float, float] = (0.16, 0.0, 0.10)
     gripper_lock_s: float = 0.6   # 그리퍼가 물리적으로 움직이는 시간. 답답하면 줄인다
     require_joint_state: bool = True  # True: 로봇 현재 자세를 알기 전에는 움직이지 않음
     arm: ArmModel = field(default_factory=ArmModel)
