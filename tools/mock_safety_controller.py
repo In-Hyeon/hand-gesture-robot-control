@@ -9,12 +9,11 @@ from rcl_interfaces.msg import ParameterDescriptor
 from rclpy._rclpy_pybind11 import RCLError
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.time import Time
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64, String
 from std_srvs.srv import Trigger
 
-from hand_teleop.safety import JointCommand, SafetyConfig, SafetyGate
+from hand_teleop.safety import JointCommand, SafetyConfig, SafetyGate, State
 from hand_teleop.safety_ros import SafetyROS
 
 
@@ -31,9 +30,11 @@ class MockSafetyController(Node):
         self.halted = True
         self.activated_at = 0
         self.hand_deadline = 0
+        self.command_deadline = self.command_stamp = 0
         self.hand_stamp = 0
         self.hand_anchor = None
         self.sim_stationary = False
+        self.halt_stamp = 0
         self.input_source = self.declare_parameter(
             "input_source", "joint_command", ParameterDescriptor(read_only=True)).value
         if self.input_source not in ("joint_command", "hand_state"):
@@ -49,7 +50,7 @@ class MockSafetyController(Node):
         )
         self.gate = SafetyGate(config, self.halt, self.halt_confirmed,
                                hand_input_ready=hand_input_ready)
-        self.safety = SafetyROS(self, self.gate)
+        self.safety = SafetyROS(self, self.gate, poll=self.poll_safety)
         self.create_service(Trigger, "~/activate", self.activate)
         if self.input_source == "hand_state":
             from hand_teleop_msgs.msg import HandState
@@ -82,34 +83,57 @@ class MockSafetyController(Node):
         self.hand_anchor = None
         self.halted = True
         self.sim_stationary = False
+        self.halt_stamp = self.get_clock().now().nanoseconds
         self.emit("HALT", dict.fromkeys(NAMES, 0.0))
 
     def observe_joint_state(self, message):
         if self.safety.observe_joint_state(message) and self.sim_output:
             velocities = dict(zip(message.name, message.velocity))
-            self.sim_stationary = all(abs(velocities.get(name, float("inf"))) < 0.01 for name in NAMES)
+            stamp = message.header.stamp.sec * 10**9 + message.header.stamp.nanosec
+            if self.halt_stamp > self.get_clock().now().nanoseconds + 50_000_000:
+                self.halt()
+            self.sim_stationary = (stamp > self.halt_stamp
+                                   and all(abs(velocities.get(name, float("inf"))) < 0.01 for name in NAMES))
 
     def halt_confirmed(self):
+        if (self.gate.fault is not None and self.gate.fault.reason == "COMMAND_INPUT_TIMEOUT"
+                and time.monotonic_ns() >= self.command_deadline):
+            return False
         return self.halted and (not self.sim_output or self.sim_stationary)
+
+    def poll_safety(self):
+        if (self.input_source == "joint_command" and self.gate.state is State.RUNNING
+                and not self.halted and time.monotonic_ns() >= self.command_deadline):
+            self.gate.stop("COMMAND_INPUT_TIMEOUT")
+        self.gate.poll()
 
     def activate(self, request, response):
         response.success = self.gate.activate()
         if response.success:
             self.activated_at = self.get_clock().now().nanoseconds
+            self.command_stamp = self.activated_at
             self.hand_anchor = None
         response.message = self.gate.state.value
         self.safety.publish_status()
         return response
 
     def command(self, message):
-        stamp = Time.from_msg(message.header.stamp).nanoseconds
-        if not 0 < stamp <= self.get_clock().now().nanoseconds:
+        self.poll_safety()
+        stamp = message.header.stamp.sec * 10**9 + message.header.stamp.nanosec
+        age = self.get_clock().now().nanoseconds - stamp
+        if stamp <= self.command_stamp or not 0 <= age < HAND_TIMEOUT_NS:
             return
-        if self.gate.check_input(message.velocity) and stamp > self.activated_at:
-            velocities = dict(zip(message.name, message.velocity))
-            if len(message.name) != len(message.velocity) or len(velocities) != len(message.name):
-                velocities = {}
-            self.gate.submit([JointCommand(velocities=velocities)], self.send)
+        self.command_stamp = stamp
+        self.gate.check_input(message.velocity)
+        velocities = dict(zip(message.name, message.velocity))
+        if len(message.name) != len(message.velocity) or len(velocities) != len(message.name):
+            velocities = {}
+        points = self.gate.checked_points([JointCommand(velocities=velocities)])
+        if points is not None:
+            self.command_deadline = time.monotonic_ns() + HAND_TIMEOUT_NS - age
+            self.gate.submit(points, self.send)
+        else:
+            self.command_deadline = 0
         self.safety.publish_status()
 
     def hand_stream_ready(self):
@@ -123,7 +147,7 @@ class MockSafetyController(Node):
             self.hand_stamp = self.hand_deadline = 0
             self.gate.poll()
             return
-        stamp = Time.from_msg(message.header.stamp).nanoseconds
+        stamp = message.header.stamp.sec * 10**9 + message.header.stamp.nanosec
         age = source_now - stamp
         if stamp <= self.hand_stamp or not 0 <= age < HAND_TIMEOUT_NS:
             return
@@ -165,7 +189,7 @@ class MockSafetyController(Node):
             self.emit("HOLD", dict.fromkeys(NAMES, 0.0))
 
     def send(self, points):
-        self.halted = False
+        self.halted = not any(points[0].velocities.values())
         self.emit("MOVE", points[0].velocities)
 
 

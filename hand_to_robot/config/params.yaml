@@ -33,7 +33,9 @@ fake_hand_node:
 
 bridge_node:
   ros__parameters:
-    input_topic: /robot/cmd_raw    # 안전 노드 추가 후 /robot/cmd_safe
+    input_topic: /robot/cmd_raw
     arm_topic: /arm_controller/joint_trajectory   # TODO: 추정값, 실제 컨트롤러 토픽 확인
     joint_names: [joint1, joint2, joint3, joint4, joint5]   # TODO
+    joint_state_topic: /joint_states
+    robot_description_topic: /robot_description
     time_from_start_s: 0.15

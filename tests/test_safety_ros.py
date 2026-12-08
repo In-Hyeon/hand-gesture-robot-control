@@ -198,6 +198,26 @@ class SafetyROSTest(unittest.TestCase):
         self.assertEqual([event["event"] for event in self.output], ["MOVE", "HALT", "MOVE"])
         self.assertEqual(self.output[-1]["velocities"], dict.fromkeys(NAMES, 0.1))
 
+    def test_replayed_direct_velocity_expires_even_with_live_joint_feedback(self):
+        self.start()
+        self.feed()
+        self.wait(lambda: self.controller.gate.feedback_ready)
+        self.assertTrue(self.call(self.activate))
+        self.command()
+        self.wait(lambda: len(self.output) == 1)
+        stamp = self.probe.get_clock().now().to_msg()
+        end = time.monotonic() + 0.26
+        while time.monotonic() < end:
+            self.command(stamp)
+            self.executor.spin_once(timeout_sec=0.005)
+        self.wait(lambda: len(self.output) == 2)
+        self.assertEqual(self.output[-1]["event"], "HALT")
+        self.assertEqual(self.controller.gate.fault.reason, "COMMAND_INPUT_TIMEOUT")
+        self.assertFalse(self.call(self.reset))
+        self.command(velocity=0.0)
+        self.wait(lambda: self.controller.command_deadline > time.monotonic_ns())
+        self.assertTrue(self.call(self.reset))
+
     def test_hand_state_drives_only_mock_and_requires_reactivation_after_timeout(self):
         try:
             from hand_teleop_msgs.msg import HandState
