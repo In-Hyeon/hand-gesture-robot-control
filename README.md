@@ -22,16 +22,20 @@ hand_teleop_msgs/        /hand/state 메시지 정의 (ROS 2 패키지)
   README.md                인식부·제어부 역할 분담, 좌표 규칙, 모드 전이
 hand_teleop/             인식부 Python 코드
   tracker.py               손 좌표 모듈 (ROS 없는 순수 Python)
-  filters.py               떨림 필터: 이동평균, 데드존, One Euro (같은 입력에 바꿔 끼우는 구조)
+  filters.py               떨림 필터: 이동평균, 데드존, One Euro, 상태 인지형 (같은 입력에 바꿔 끼우는 구조)
   camera.py                웹캠 열기 (노드와 도구가 같은 설정 사용)
   clutch.py                재개 보호: 손 소실·튐 뒤에는 활성화 전까지 조작 모드를 내지 않음, 짧은 끊김 유예
   ros_node.py              인식 노드: 웹캠 → tracker → 필터 → /hand/state 발행
-  gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·gripper, 활성화·정지)
+  preview_ui.py            미리보기 창 화면 구성 (카메라 1.5배 + 상태 패널: mode, 그리퍼·pinch, 명령 손 제스처, 손 속도)
+  gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·활성화·정지, 조작 손 pinch → gripper)
 tests/                     제스처 판별 테스트 (ROS·웹캠 불필요, python -m pytest -q tests)
 tools/
   check_env.py             웹캠 + MediaPipe 동작과 FPS 점검
   capture.py               필터 비교 화면, 원본 좌표 CSV 녹화 (ROS 없이)
-  compare_filters.py       녹화 CSV로 필터·파라미터 오프라인 비교 (떨림 감소율, 지연, 5mm 반영률)
+  gesture_preview.py       제스처 + 재개 보호 미리보기 (ROS 없이, 노드와 같은 순서). Windows에서도 동작
+  evaluate_trials.py       평가 시행 결과(*_trials.csv) → 활성화·정지 실패율, 그리퍼·높이 성공률, 오작동률 (참여자 평균 ± 95% CI), 처리 속도(FPS·손 인식·제스처 판별 ms)
+  compare_filters.py       녹화 CSV로 필터·파라미터 오프라인 비교 (빠른 떨림 감소율, 지연, 5mm 반영률, 추종 오차)
+  pinch_check.py           그리퍼 pinch 진단: 자세별(정면·손목 꺾음·옆으로 돌림·이동) 단계 안내에 따라 랜드마크 좌표를 녹화(영상 저장 안 함)
   mp_smoothing_check.py    MediaPipe VIDEO 모드와 IMAGE 모드의 정지 떨림 비교 (내부 보정 여부 확인)
   setup_ros_jazzy.sh       ROS 2 Jazzy, rosbag2, .venv-ros, MediaPipe 모델 설치
 models/                  MediaPipe 모델 (설치 스크립트가 받음, git 제외)
@@ -64,9 +68,9 @@ models/                  MediaPipe 모델 (설치 스크립트가 받음, git �
 
 **떨림 필터 (`hand_teleop/filters.py`)**
 - 모든 필터가 `update(t, x, y) -> (x, y)`, `reset()` 형태라서 같은 녹화 입력에 바꿔 끼워 비교할 수 있다.
-- `ma`(이동평균): 최근 N프레임 평균. `deadzone`: 반경 안의 움직임은 무시하고, 벗어나면 경계까지만 따라간다(출력이 튀지 않음). `oneeuro`: 느릴 때 강하게, 빠를 때 약하게 거른다(x, y에 같은 차단 주파수를 써서 궤적 모양 유지).
+- `ma`(이동평균): 최근 N프레임 평균. `deadzone`: 반경 안의 움직임은 무시하고, 벗어나면 경계까지만 따라간다(출력이 튀지 않음). `oneeuro`: 느릴 때 강하게, 빠를 때 약하게 거른다(x, y에 같은 차단 주파수를 써서 궤적 모양 유지). `stateaware`(상태 인지형): One Euro를 기본으로, 손이 멈춰 있으면(속도 < `speed_th`가 `hold_s` 동안) 정지용 beta로 강하게, 움직이면 바로 이동용 beta로 빠르게 거른다. 두 상태가 같은 내부 상태를 이어 써서 전환 때 출력이 튀지 않는다.
 - 손을 놓치면 필터를 초기화한다. 한 프레임에 `max_jump`보다 멀리 튀면 다른 손으로 넘어간 것으로 보고 그 프레임을 `IDLE`로 낸다(제어부가 기준점을 새로 잡아 로봇이 튀지 않음).
-- 파라미터 기본값은 임시값이다. 녹화 데이터로 비교한 뒤 정한다.
+- 노드 기본값(`stateaware`, `oneeuro`)은 `tools/compare_filters.py` 비교 결과로 정했다(녹화 1회, 노트북 웹캠). 다른 조명·참여자 녹화로 다시 확인한다.
 
 **재개 보호 (`hand_teleop/clutch.py`)**
 - 노드는 시작할 때, 그리고 손을 유예보다 길게 놓치거나 위치가 튀면 "해제" 상태가 된다. 해제 상태에서는 손이 다시 보여도 `IDLE`이다(안전 규칙 "재개는 클러치 또는 버튼으로만").
@@ -88,19 +92,19 @@ models/                  MediaPipe 모델 (설치 스크립트가 받음, git �
   - 손 소실·튐·겹침 처리는 `ResumeGuard`와 `tracker` 한 곳에만 있다. 제스처 쪽에 따로 두지 않는다
 
 **제스처 판별 (`hand_teleop/gesture/`)**
-- 명령 손(조작 손이 아닌 손)의 제스처만 본다. 조작 손은 위치만 맡으므로 손모양이 바뀌어도 아무 일 없다.
+- 명령 손(조작 손이 아닌 손)은 활성화·정지·높이, 조작 손은 위치와 그리퍼(엄지·검지 pinch)를 맡는다. 조작 손의 다른 손모양(주먹·손바닥 등)은 아무 일 없다.
 
-| 명령 손 제스처 | 대기(IDLE) | 조작 중 |
+| 제스처 | 대기(IDLE) | 조작 중 |
 |---|---|---|
 | 샤카 0.5초 (엄지·새끼만 펴기) | 두 손이 보일 때 **샤카가 아닌 손을 조작 손으로 활성화** | **정지** (`guard.disarm`). 0.5초 확정 전에도 `HOLD` |
 | V자 | - | 하는 동안 `HEIGHT`, 5프레임 연속 V자가 아니면(내려도) `MOVE` |
-| 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (5프레임 연속일 때만). 바뀌는 중에는 `HOLD` |
+| **조작 손** 엄지·검지 모으기 / 벌리기 (pinch) | - | 그리퍼 `CLOSE` / `OPEN` (닫기 5프레임, 열기 12프레임 연속일 때만). 바뀌는 중에는 `HOLD`(위치 고정). 짧게 톡 붙이면(5프레임 미만) 안 잡히니 잡는 동안 붙인 채로 유지 |
 
 - 샤카로 전환한 뒤에는 손을 풀었다가 다시 해야 다음 전환이 된다(활성화 직후 샤카를 계속 쥐고 있으면 `HOLD`, 풀면 `MOVE`).
 - `ResumeGuard`가 `HOLD`·`IDLE`이면 제스처와 상관없이 그 값이고, 그동안 `gripper`는 직전 값으로 고정된다.
 - 판별은 규칙 기반(손가락 관절 각도)이고, 랜드마크 x만 뒤집어 판별한다(규칙을 거울 영상으로 만들었기 때문). `/hand/state`의 x·y는 그대로다.
-- 그리퍼 pinch는 원준 님 저장소(p_silmu)의 `hand_features`·`DwellHysteresis`와 같은 식이다: 엄지끝~검지끝 거리 / 손목~중지 뿌리 거리가 0.22 미만이면 `CLOSE`, 0.30 초과면 `OPEN`, 그 사이는 직전 값 유지. 확정은 5프레임 연속. V자·샤카 중과 그만둔 뒤 0.7초(`pinch_settle_s`)는 그리퍼를 바꾸지 않는다.
-- 그리퍼 기본은 pinch(12/2 팀 결정 기준). 주먹/손바닥으로 바꾸려면 `-p gripper_gesture:=fist_palm` (역할표 `team_bridge.default_roles()`).
+- 그리퍼 pinch는 원준 님 저장소(p_silmu)의 `hand_features`·`DwellHysteresis`와 같은 식이다: 엄지끝~검지끝 거리 / 손목~중지 뿌리 거리가 0.22 미만이면 `CLOSE`, 0.30 초과면 `OPEN`, 그 사이는 직전 값 유지. 확정은 5프레임 연속. 명령 손 pinch(`gripper_hand:=command`)일 때만 V자·샤카 중과 그만둔 뒤 0.7초(`pinch_settle_s`)는 그리퍼를 바꾸지 않는다.
+- 그리퍼 기본은 조작 손 pinch(팀 합의로 명령 손에서 옮김). 명령 손 pinch로 되돌리려면 `-p gripper_hand:=command`, 명령 손 주먹/손바닥은 `-p gripper_gesture:=fist_palm` (역할표 `team_bridge.default_roles()`).
 - 재시작은 샤카 또는 `/hand/activate`("조종 시작" 버튼), Space는 정지 전용(12/5 결정).
 - 제어부: 그리퍼가 바뀌는 중·정지 후보(샤카 0.5초 전)에는 `HOLD`가 나가고, 확정되면 `HOLD → MOVE`라 기준점을 다시 잡으면 된다.
 - 테스트: `python -m pytest -q tests` (ROS·웹캠 없이 가짜 손으로 양손 시나리오)
@@ -133,8 +137,10 @@ ros2 topic echo /hand/state
 | `cam`, `width`, `height`, `fps` | 0, 640, 480, 30 | 웹캠 번호와 요청 해상도·FPS (실제 적용값은 시작 로그에 출력) |
 | `min_confidence` | 0.5 | MediaPipe 손 검출·존재·추적 임계값. 이보다 낮으면 손 없음(`IDLE`) |
 | `gestures` | true | 제스처 판별(양손 방식)로 mode·gripper를 정한다. false면 아래 `mode_when_tracking` 임시 동작, gripper는 항상 OPEN |
-| `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 주먹/손바닥 |
+| `gripper_gesture` | pinch | 그리퍼 제스처. pinch = 엄지·검지 모으기/벌리기, fist_palm = 명령 손 주먹/손바닥 |
+| `gripper_hand` | control | pinch를 볼 손. control = 조작 손, command = 명령 손(이전 방식) |
 | `pinch_close`, `pinch_open` | 0.22, 0.30 | pinch 비율(엄지끝~검지끝 / 손목~중지 뿌리)이 이보다 작으면 CLOSE, 크면 OPEN |
+| `pinch_open_frames` | 12 | 그리퍼 열기(CLOSE → OPEN) 확정 프레임 수(닫기는 5). 붙인 채 손목을 꺾거나 돌리면 검지 끝 랜드마크가 잠깐 튀어 열리는 것을 막는다. 대신 벌린 뒤 약 0.4초 뒤에 열린다 |
 | `mode_when_tracking` | idle | `gestures:=false`일 때 활성화 상태에서 손이 보이면 낼 mode (idle / move / height / hold) |
 | `overlap_frames` | 5 | 두 손 겹침 뒤 조작 손을 좌우 라벨로 확인할 연속 프레임 수. 0이면 겹치는 즉시 IDLE |
 | `overlap_s` | 3.0 | 겹침 대기 최대 시간(초). 넘으면 IDLE |
@@ -144,22 +150,26 @@ ros2 topic echo /hand/state
 | `auto_resume` | false | true면 손 소실·튐·겹침 뒤 화면에 손이 하나만 0.5초 보이면 자동 재개 (두 손이 보이면 어느 손인지 몰라 기다림). 정지(`x`·정지 제스처)는 활성화 전까지 유지. 시뮬레이션 시험용, 실물 금지 |
 | `grace_frames` | 2 | 짧은 끊김 유예 프레임 수. 이 이하로 놓치면 `HOLD`로 기다림. 0이면 유예 없음 |
 | `grace_s` | 0.1 | 짧은 끊김 유예 시간(초). 프레임 수와 둘 다 만족해야 유예 |
-| `preview` | false | true면 카메라 미리보기 창(거울 반전, 저장 안 함). `a`는 추적 중인 손으로 활성화, Space·`x`는 정지, `o`·`p`는 양손 활성화 시험 |
+| `preview` | false | true면 카메라 미리보기 창(거울 반전, 저장 안 함, 창 크기 조절 가능). 점검·시연용. 저장소 루트의 `./run_preview.sh`로 바로 실행할 수 있다(뒤에 `-p 이름:=값` 추가 가능). 창에서 `a` = 지금 추적 중인 손으로 활성화("조종 시작" 버튼과 같음), Space·`x` = 정지(정지 전용, 다시 눌러도 활성화 안 됨; 인식부 해제 및 `/robot_safety/stop` 요청), `o`/`p` = 양손 활성화 시험(제스처를 끄고 시험할 때: 누른 뒤 5초 안에 명령 손을 올려 두 손이 0.5초 보이면 `o`는 먼저 있던 손, `p`는 다른 손을 조작 손으로) |
 | `speed_warn` | 180 | 미리보기 속도 경고 기준(px/s, 640px 영상 기준). 조작 중 조작 손이 이보다 빠르면 "TOO FAST" 표시. 빠르면 영상이 흐려져 손을 놓치고 HOLD가 된다(12/7 측정: 200px/s 미만 놓침 0, 250px/s부터 놓침). 종료 때 속도 구간별 손 놓침 표를 출력한다 |
-| `filter` | none | none / ma / deadzone / oneeuro. 녹화는 none(원본 좌표)으로 한다 |
+| `filter` | stateaware | none / ma / deadzone / oneeuro / stateaware. 기본은 필터 비교로 고른 상태 인지형. 원본 좌표는 `filter:=none`이나 `/hand/raw`(필터와 상관없이 항상 원본) |
 | `ma_window` | 5 | 이동평균 프레임 수 |
 | `deadzone_radius` | 0.003 | 데드존 반경 (정규화 단위) |
-| `oneeuro_min_cutoff`, `oneeuro_beta`, `oneeuro_d_cutoff` | 1.0, 10.0, 1.0 | One Euro 파라미터 |
+| `oneeuro_min_cutoff`, `oneeuro_beta`, `oneeuro_d_cutoff` | 0.005, 10.0, 1.0 | One Euro 파라미터 (필터 비교 선정값) |
+| `stateaware_min_cutoff`, `stateaware_beta_still`, `stateaware_beta_move`, `stateaware_speed_th`, `stateaware_hold_s` | 0.5, 0.0, 50.0, 0.0125, 0.1 | 상태 인지형 파라미터 (정지·이동 beta, 정지 판정 속도(정규화/초)·유지 시간(초)) |
 | `max_jump` | 0.1 | 한 프레임 최대 이동량 (정규화 단위). 넘으면 그 프레임 `IDLE` + 필터 초기화 |
 
 ```bash
-.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro -p oneeuro_beta:=10.0
+.venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p filter:=oneeuro   # 고정 One Euro로 바꿔 실행
 ```
 
 ROS 없이 확인할 때:
 ```bash
 .venv-ros/bin/python tools/check_env.py          # 웹캠 + MediaPipe FPS
 .venv-ros/bin/python tools/capture.py            # 필터 비교 화면: 원본(빨강)과 필터 출력(초록), 1~4로 필터 전환 (q 종료)
+.venv-ros/bin/python tools/gesture_preview.py    # 제스처 미리보기: 샤카 활성화·정지, V자, pinch(--gripper fist_palm이면 주먹·손바닥) → 나갈 mode·gripper 표시 (--log로 CSV, 옆에 처리 속도 _perf.csv)
+.venv-ros/bin/python tools/gesture_preview.py --trials all --participant T02 --condition front_50cm --log ~/recordings/T02.csv   # 평가 시행 (화면 큐에 맞춰 동작, 결과 T02_trials.csv)
+.venv-ros/bin/python tools/evaluate_trials.py ~/recordings/*_trials.csv --by-condition   # 평가 지표 표
 .venv-ros/bin/python -m hand_teleop.tracker      # tracker 자체 점검 (카메라 불필요)
 .venv-ros/bin/python -m hand_teleop.filters      # 필터 자체 점검: 같은 가상 입력에 필터 4개 적용 (카메라 불필요)
 .venv-ros/bin/python -m hand_teleop.clutch       # 재개 보호 자체 점검 (카메라 불필요)
@@ -181,12 +191,14 @@ ROS 없이 확인할 때:
 ```
 | 지표 | 계산 | 목표 |
 |---|---|---|
-| 정지 떨림 감소율 | 1초 창마다 2D 표준편차 평균, 원본 대비 (처음 3초 제외) | 70% 이상 |
-| 빠른 떨림 감소율 (보조) | 0.5초 이동평균을 뺀 나머지(≈2Hz 이상)의 RMS, 원본 대비. 느린 손 흔들림을 뺀 잡음 성분 | 참고 |
+| 빠른 떨림 감소율 | 정지 녹화에서 0.5초 이동평균을 뺀 나머지(≈2Hz 이상)의 RMS, 원본 대비. 느린 손 흔들림을 뺀 잡음 성분 | 70% 이상 |
 | 필터 추가 지연 | 1ms 격자로 보간한 원본·필터 출력의 상호상관이 최대인 시간차 | 50ms 이내 |
 | 5mm 반영률 | 멈춘 구간 사이 이동량을 원본 이동 방향으로 투영한 비율 | 90% 이상 |
+| 느린 이동 반영률 | 정지 녹화에 5mm/s 경사(3초)를 더해, 경사 끝에서 필터 출력이 따라간 비율. 5mm 크기는 미세 이동 녹화에서 잰다. 정지에서 출력을 얼리는 필터는 빠른 떨림·5mm 반영(멈춘 뒤 따라잡으면 통과)만으로 걸러지지 않아 추가했다 | 90% 이상 |
+| 이동 중 추종 오차 | 이동 녹화에서 원본 대비 필터 출력의 2D RMS(px, `--mm-per-unit`을 주면 mm도). 지연만큼 시간을 맞춘 값도 같이 낸다(전체 오차 중 지연 몫과 모양이 뭉개진 몫을 나눠 보려고) | 보고 |
+| 정지 떨림 감소율 (참고) | 1초 창마다 2D 표준편차 평균, 원본 대비 (처음 3초 제외). 이전 지표. 정지 떨림 대부분이 1Hz 미만의 실제 손 흔들림이라 지연 없이는 줄일 수 없어 목표에서 뺐다 | 참고 |
 
-세 지표 모두 비율·시간이라 영상 좌표 → mm 배율 없이 계산된다. 지연 50ms 이내와 반영률 90% 이상을 만족하는 조합 중 떨림 감소가 가장 큰 것을 고른다.
+비율·시간 지표는 영상 좌표 → mm 배율 없이 계산된다. 지연 50ms 이내, 5mm 반영률 90% 이상, 느린 이동 반영률 90% 이상을 만족하는 조합 중 **빠른 떨림 감소가 가장 큰 것**을 고르고(`summary.md`에는 모든 목표를 만족하는 조합 중 **지연이 가장 짧은 것**도 함께 낸다), 추종 오차는 함께 보고한다. 노드와 같이 직전 프레임보다 `max_jump`(0.1)보다 튄 프레임은 손이 없는 것으로 보고 구간을 나눈다(노드는 그 프레임에서 IDLE·필터 초기화).
 
 ## 데이터 규칙
 - 원본 영상은 저장하지 않고 랜드마크 좌표만 남긴다. rosbag2 녹화에도 영상 토픽은 넣지 않는다.
@@ -195,6 +207,6 @@ ROS 없이 확인할 때:
 | 상태 | 항목 |
 |---|---|
 | 완료 | `/hand/state` 메시지 v0.1, 손 좌표 모듈, 인식 노드 (640×480에서 약 29.5 FPS, 처리 12~15 ms/프레임), 떨림 필터 3종과 교체 구조 |
-| 진행 중 | rosbag2 녹화와 필터 오프라인 비교 (정지 떨림 감소율, 교차상관 지연, 5mm 미세 이동 반영률), 파라미터 선정 |
+| 진행 중 | rosbag2 녹화와 필터 오프라인 비교 (빠른 떨림 감소율, 교차상관 지연, 5mm 미세 이동 반영률, 이동 중 추종 오차), 파라미터 선정 |
 | 진행 중 | 제스처 판별(양손 방식: 샤카 활성화·정지, V자 높이, pinch 그리퍼) 노드 연결, 실측 튜닝 |
 | 예정 | 명령 생성 노드, Gazebo 시뮬레이션, OMX-AI 실물 연동 |

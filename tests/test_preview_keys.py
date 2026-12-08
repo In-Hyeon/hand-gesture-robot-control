@@ -22,7 +22,10 @@ class PreviewKeysTest(unittest.TestCase):
             guard=ResumeGuard(), hand_last=self.hand, activate=Mock(return_value=True),
             publish_activation=Mock(), get_logger=Mock(), other_until=None, two_since=None,
             preview_stop_client=client, preview_stop_future=None, gesture=None,
-            tracker=SimpleNamespace(others=[]), n=20, last_overlap=-1)
+            tracker=SimpleNamespace(others=[], hands=[]), n=20, last_overlap=-1,
+            spd_last=None, spd_warn_t=-1.0, speed_warn=180.0,
+            filter=SimpleNamespace(name="stateaware"),
+            gestures=SimpleNamespace(cfg=SimpleNamespace(gripper_hand="control")))
         self.node.on_preview_key = lambda key: ros_node.HandStateNode.on_preview_key(self.node, key)
 
     def test_a_uses_the_safety_activation_event(self):
@@ -40,6 +43,8 @@ class PreviewKeysTest(unittest.TestCase):
                 self.node.on_preview_key(ord(key))
                 self.node.on_preview_key(ord(key))
                 self.node.on_preview_key(ord('a'))
+                self.node.on_preview_key(ord('o'))
+                self.assertIsNone(self.node.other_until)
                 self.assertFalse(self.node.guard.armed)
                 self.node.activate.assert_not_called()
                 self.node.publish_activation.assert_not_called()
@@ -51,12 +56,13 @@ class PreviewKeysTest(unittest.TestCase):
 
         def preview(at, key=-1):
             with patch.object(ros_node.time, 'perf_counter', return_value=at), \
-                 patch.object(ros_node.cv2, 'imshow'), \
+                 patch.object(ros_node.preview_ui, 'show'), \
                  patch.object(ros_node.cv2, 'waitKey', return_value=key):
                 ros_node.HandStateNode.show(self.node, frame.copy(), self.hand, message)
 
         for prepare, stop in (('o', ' '), ('p', 'x')):
             with self.subTest(prepare=prepare, stop=stop):
+                self.node.preview_stop_future = None
                 self.node.tracker.others = []
                 preview(10.0, ord(prepare))
                 self.assertIsNotNone(self.node.other_until)
