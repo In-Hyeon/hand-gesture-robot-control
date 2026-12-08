@@ -36,8 +36,9 @@ ros2 topic echo /robot/cmd_raw --field target_xyz
 .venv-ros/bin/python -m hand_teleop.ros_node --ros-args -p mode_when_tracking:=move -p auto_resume:=true
 ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false
 
-# (C) 시뮬레이션 로봇과 연결 (/joint_states 필요, 브리지 실행)
+# (C) 시뮬레이션 로봇과 연결 (/joint_states 필요, 브리지 실행). 기본 구성은 OMX-AI
 ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false robot:=true
+ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false robot:=true variant:=omx_f   # 비 AI 구성
 ```
 가짜 인식 노드와 실제 인식 노드를 같이 켜면 둘 다 `/hand/state` 로 발행해서 섞인다. (B)에서는 `fake:=false`.
 
@@ -69,17 +70,18 @@ ROS 없이 확인: `cd hand_to_robot && python3 -m unittest discover -s test -v`
 ## 아직 확인해야 할 임시값
 | 항목 | 현재값 | 확인 방법 |
 |---|---|---|
-| 컨트롤러 토픽 | omx_f: `/arm_controller/joint_trajectory` (5관절). omx_f_follower_ai: `/leader/joint_trajectory` 로 리매핑, 6관절(gripper_joint_1 포함) | 사용할 로봇 구성(launch) 확정 |
-| 그리퍼 | omx_f: `gripper_controller` (GripperActionController, 액션 `gripper_cmd`). follower_ai: arm_controller 에 포함 | 위와 같음 |
+| 로봇 구성 | **OMX-AI = omx_f_follower_ai** (팀 확인). 6관절 arm_controller(`gripper_joint_1` 포함), 입력 토픽 `/leader/joint_trajectory` (launch 파일 분석 기준, 이 구성의 시뮬레이션은 아직 실행 전). omx_f(비 AI)는 5관절 `/arm_controller/joint_trajectory` + 별도 `gripper_controller` 액션 | `omx_f_follower_ai_gazebo.launch.py` 로 `ros2 control list_controllers`, `ros2 topic list` 확인 |
+| 그리퍼 열림/닫힘 값 | `gripper_open`/`gripper_close` = 0.0/0.0 (미설정 → 그리퍼 안 움직임) | 시뮬레이션에서 `gripper_joint_1` 값 시험 후 입력 (실물은 작은 값부터) |
 | 사용자 축 → 로봇 축 | 사용자 오른쪽 = 로봇 -y, 위 = +x | 실제 배치. 반대면 `rotation` 부호 변경 |
 | 배율 | xy 0.5 m, z 0.4 m (영상 너비 1.0 당) | 연동하며 조정 (요청: gain_xy 는 크게 낮추지 않기) |
 | 그리퍼 잠금 | 0.6 s | 시뮬레이션에서 답답하면 줄인다 |
 
 ## 검증 상태
-- 단위 테스트 29개 (ROS 없이, URDF 체인 FK 대조 포함): 팀 규칙(0.2초, confidence 미사용, HOLD→MOVE 기준점 재설정, 모드 전환, 그리퍼 잠금, 속도·작업 공간 제한)
+- 단위 테스트 36개 (ROS 없이, URDF 체인 FK 대조·브리지 궤적 생성 포함): 팀 규칙(0.2초, confidence 미사용, HOLD→MOVE 기준점 재설정, 모드 전환, 그리퍼 잠금, 속도·작업 공간 제한)
 - 가짜 시나리오 24초 연속 시험: 작업 공간·속도 제한 위반 없음 (`tools/offline_sim.png`)
 - ROS 노드: 가짜 rclpy 로 동작 흐름 확인. 실제 ROS 2 Jazzy 에서의 빌드·실행은 PR 올린 뒤 확인 필요
-- 미구현: 그리퍼 구동(브리지), 안전 감시 노드 연동, 실제 로봇/Gazebo 연동
+- 그리퍼: OMX-AI 는 궤적에 포함되므로 브리지가 6번째 값으로 보낸다(그리퍼 전환 중 HOLD 여도 전송). 열림/닫힘 값은 미설정. omx_f 의 그리퍼 액션은 미구현
+- 미구현: 안전 모듈 연동, 실제 로봇 연동
 
 ## 알려진 한계
 - 6자유도 자세 제어 없음(위치만, 말단 기울기 고정). joint5(roll)는 0 고정
