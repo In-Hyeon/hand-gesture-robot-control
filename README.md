@@ -2,6 +2,7 @@
 ## 해당 작업은 12/07 아침에 PR들이 Merge 된 시점을 기준으로 진행되었다.
 -> 12/08 PR 이후의 main 과 연동 테스트는 아직 시행하지 못하였다. 
 
+---
 
 `/hand/state`(`hand_teleop_msgs/HandState`) → `/robot/cmd_raw`(`robot_cmd_msgs/RobotCmd`).
 클러치 기준 상대 매핑 + 위치 전용 해석 IK + 관절 `JointTrajectory` 브리지(임시). 담당: 정성수.
