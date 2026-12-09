@@ -48,6 +48,11 @@ class GenParams:
     gripper_lock_s: float = 0.6   # 그리퍼가 물리적으로 움직이는 시간. 답답하면 줄인다
     require_joint_state: bool = True  # True: 로봇 현재 자세를 알기 전에는 움직이지 않음
     arm: ArmModel = field(default_factory=ArmModel)
+    # 가장자리 이동(조이스틱식): 손이 화면 가장자리 띠 안에 들어가면 들어간 깊이에 비례해 기준점을
+    # 그 방향으로 계속 민다(최고 edge_speed). 화면 끝에 닿아 더 갈 곳이 없을 때 계속 움직이게 한다.
+    edge_band: float = 0.15       # 띠 폭 [영상 너비 비율]
+    edge_speed: float = 0.03      # [m/s] 띠 끝에서의 속도. 0 이면 끔
+    frame_h: float = 0.75         # 영상 높이 / 너비 (x, y 모두 너비로 정규화, 640x480)
 
 
 @dataclass
@@ -141,6 +146,7 @@ class CommandGenerator:
             self.relatch = True
             return self._out(False, 'GRIPPER_LOCK')
 
+        self._edge_drive(hand, dt)
         goal = self._goal(hand)
         step = [g - t for g, t in zip(goal, self.target)]
         n = math.sqrt(sum(s * s for s in step))
@@ -164,20 +170,51 @@ class CommandGenerator:
         else:
             self.joints = ik(self.target, self.p.arm).joints
 
-    def _goal(self, hand: HandInput):
+    def _to_robot(self, dx: float, dy: float, mode: int, gain_xy: float, gain_z: float):
+        """영상 좌표 변화(dx 오른쪽+, dy 아래+, 반전 전) -> 로봇 베이스 좌표 변화"""
         p = self.p
-        dx = hand.x - self.hand_ref[0]
         if p.mirror_x:
             dx = -dx                                   # 사용자 오른쪽 = 영상 왼쪽
-        dup = -(hand.y - self.hand_ref[1])            # 영상 y 는 아래가 +
-        if hand.mode == MODE_HEIGHT:
-            cam = (0.0, 0.0, p.gain_z * dup)          # HEIGHT: y 변화량만, x 는 무시
+        dup = -dy                                      # 영상 y 는 아래가 +
+        if mode == MODE_HEIGHT:
+            cam = (0.0, 0.0, gain_z * dup)            # HEIGHT: y 변화량만, x 는 무시
         else:
-            cam = (p.gain_xy * dx, p.gain_xy * dup, 0.0)
+            cam = (gain_xy * dx, gain_xy * dup, 0.0)
         r = p.rotation
-        d = [r[0] * cam[0] + r[1] * cam[1] + r[2] * cam[2],
-             r[3] * cam[0] + r[4] * cam[1] + r[5] * cam[2],
-             r[6] * cam[0] + r[7] * cam[1] + r[8] * cam[2]]
+        return [r[0] * cam[0] + r[1] * cam[1] + r[2] * cam[2],
+                r[3] * cam[0] + r[4] * cam[1] + r[5] * cam[2],
+                r[6] * cam[0] + r[7] * cam[1] + r[8] * cam[2]]
+
+    def _offset(self, hand: HandInput):
+        p = self.p
+        return self._to_robot(hand.x - self.hand_ref[0], hand.y - self.hand_ref[1], hand.mode,
+                              p.gain_xy, p.gain_z)
+
+    def _edge_drive(self, hand: HandInput, dt: float):
+        """가장자리 띠 안의 깊이(0~1)만큼 기준점을 edge_speed 로 민다. 목표가 작업 공간 끝에 닿으면 그 축은 멈춘다
+        (그래야 손을 안쪽으로 되돌리는 즉시 로봇도 되돌아온다)."""
+        p = self.p
+        if p.edge_speed <= 0 or p.edge_band <= 0:
+            return
+
+        def depth(v, hi):  # 낮은 쪽 띠면 음수, 높은 쪽 띠면 양수, 띠 밖이면 0
+            return (max(0.0, v - (hi - p.edge_band)) - max(0.0, p.edge_band - v)) / p.edge_band
+
+        ex = max(-1.0, min(1.0, depth(hand.x, 1.0)))
+        ey = max(-1.0, min(1.0, depth(hand.y, p.frame_h)))
+        if ex == 0.0 and ey == 0.0:
+            return
+        vel = self._to_robot(ex, ey, hand.mode, p.edge_speed, p.edge_speed)
+        off = self._offset(hand)
+        ref = list(self.robot_ref)
+        for i, v in enumerate(vel):
+            if (v > 0 and ref[i] + off[i] < p.ws_max[i]) or (v < 0 and ref[i] + off[i] > p.ws_min[i]):
+                ref[i] += v * dt
+        self.robot_ref = tuple(ref)
+
+    def _goal(self, hand: HandInput):
+        p = self.p
+        d = self._offset(hand)
         return tuple(max(lo, min(hi, ref + dd))
                      for ref, dd, lo, hi in zip(self.robot_ref, d, p.ws_min, p.ws_max))
 

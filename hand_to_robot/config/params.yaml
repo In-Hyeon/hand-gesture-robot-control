@@ -17,6 +17,8 @@ command_node:
     timeout_s: 0.2                 # 팀 규칙: 0.2초 동안 /hand/state 가 없으면 인식부 고장
     home_xyz: [0.16, 0.0, 0.10]
     gripper_lock_s: 0.6            # 시뮬레이션에서 답답하면 이 값만 줄인다
+    edge_band: 0.15                # 가장자리 이동(조이스틱식): 손이 화면 가장자리 이 폭 안에 들어가면 그 방향으로 계속 이동
+    edge_speed: 0.03               # [m/s] 띠 끝에서의 속도 (깊이에 비례). 0 이면 끔
     require_joint_state: true      # launch 의 robot 인자가 덮어씀
     arm:
       base_x: -0.01125             # joint1 축의 x (URDF)

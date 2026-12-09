@@ -26,7 +26,7 @@ def run(gen, h_fn, t0, n):
 
 
 def fast(**kw):
-    base = dict(require_joint_state=False, max_speed=10.0, max_joint_speed=100.0)
+    base = dict(require_joint_state=False, max_speed=10.0, max_joint_speed=100.0, edge_speed=0.0)  # 가장자리 이동은 EdgeDriveTest 에서만
     base.update(kw)
     return GenParams(**base)
 
@@ -340,3 +340,55 @@ class ScenarioTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EdgeDriveTest(unittest.TestCase):
+    """손이 화면 가장자리 띠 안에 머물면 그 방향으로 계속 움직인다 (조이스틱식).
+    배율 0.5면 가운데서 활성화한 손은 가장자리 전에 작업 공간 끝에 닿으므로, 가장자리 쪽에서 활성화한 경우를 본다."""
+
+    def engage(self, x, y, **kw):
+        g = CommandGenerator(fast(edge_speed=0.03, **kw))
+        run(g, lambda i: hand(x=x, y=y, mode=MODE_IDLE), 0, 3)
+        run(g, lambda i: hand(x=x, y=y, mode=MODE_HOLD), 0.1, 1)
+        run(g, lambda i: hand(x=x, y=y), 0.14, 3)
+        return g
+
+    def hold_at(self, g, x, y, secs, t0=1.0):
+        cmd, _ = run(g, lambda i: hand(x=x, y=y), t0, int(secs / DT))
+        return cmd.target
+
+    def test_center_hand_does_not_drift(self):
+        g = self.engage(CX, CY)
+        a = self.hold_at(g, CX, CY, 1.0)
+        b = self.hold_at(g, CX, CY, 1.0, t0=2.0)
+        for u, v in zip(a, b):
+            self.assertAlmostEqual(u, v, places=6)
+
+    def test_image_left_edge_keeps_moving_user_right(self):
+        g = self.engage(0.16, CY, ws_min=(0.10, -0.5, 0.02))     # 띠 밖에서 활성화, 속도만 보려고 작업 공간을 넓힘
+        # 영상 왼쪽 끝 = 사용자 오른쪽(mirror_x) = 로봇 -y. 띠 끝(깊이 1)에서 0.03 m/s
+        a = self.hold_at(g, 0.0, CY, 1.0)
+        b = self.hold_at(g, 0.0, CY, 1.0, t0=2.0)
+        self.assertAlmostEqual(b[1] - a[1], -0.03, delta=0.002)
+        self.assertAlmostEqual(b[0], a[0], places=6)
+
+    def test_stops_at_workspace_and_returning_inward_moves_back_immediately(self):
+        g = self.engage(0.16, CY)
+        end = self.hold_at(g, 0.0, CY, 3.0)
+        self.assertAlmostEqual(end[1], g.p.ws_min[1], places=4)  # 작업 공간 끝에서 멈춤
+        back = self.hold_at(g, 0.16, CY, 0.5, t0=4.0)          # 활성화했던 위치로 되돌림
+        # 끝에 닿은 뒤로는 기준점이 더 밀리지 않아서, 되돌린 만큼(0.16 x 배율 0.5) 바로 돌아온다
+        self.assertAlmostEqual(back[1] - end[1], 0.08, delta=0.002)
+
+    def test_bottom_edge_moves_back_and_half_depth_is_half_speed(self):
+        g = self.engage(CX, 0.675)                             # 아래쪽 띠(0.60~0.75) 절반 깊이
+        a = self.hold_at(g, CX, 0.675, 1.0)
+        b = self.hold_at(g, CX, 0.675, 1.0, t0=2.0)
+        self.assertAlmostEqual(b[0] - a[0], -0.015, delta=0.002)  # 손 아래 = 로봇 뒤(-x)
+
+    def test_edge_speed_zero_turns_it_off(self):
+        g = self.engage(0.10, CY)
+        g.p.edge_speed = 0.0
+        a = self.hold_at(g, 0.0, CY, 1.0)
+        b = self.hold_at(g, 0.0, CY, 1.0, t0=2.0)
+        self.assertAlmostEqual(a[1], b[1], places=6)

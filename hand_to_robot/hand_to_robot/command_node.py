@@ -37,6 +37,9 @@ class CommandNode(Node):
         d('timeout_s', 0.2)
         d('home_xyz', list(gp.home_xyz))
         d('gripper_lock_s', 0.6)
+        d('edge_band', gp.edge_band)                     # 가장자리 이동 띠 폭 [영상 너비 비율]
+        d('edge_speed', gp.edge_speed)                   # [m/s], 0 이면 가장자리 이동 끔
+        d('frame_h', gp.frame_h)                         # 영상 높이/너비
         d('require_joint_state', True)
         a = ArmModel()                       # 기본값은 omx_f URDF 에서 가져온 값 (kinematics.py 참고)
         d('arm.base_x', a.base_x)
@@ -62,6 +65,7 @@ class CommandNode(Node):
             max_speed=g('max_speed'), max_joint_speed=g('max_joint_speed'),
             timeout_s=g('timeout_s'), home_xyz=tuple(g('home_xyz')),
             gripper_lock_s=g('gripper_lock_s'), require_joint_state=g('require_joint_state'),
+            edge_band=g('edge_band'), edge_speed=g('edge_speed'), frame_h=g('frame_h'),
             arm=arm))
 
         self.hand = None
