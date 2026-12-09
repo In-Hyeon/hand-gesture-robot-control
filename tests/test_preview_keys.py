@@ -105,3 +105,31 @@ class ActivationStampTest(unittest.TestCase):
     def test_wall_clock_activation_keeps_its_own_time(self):
         self.assertEqual(self.stamp_ns(5_000_000_100, 5_000_000_000), 5_000_000_100)
         self.assertEqual(self.stamp_ns(7, None), 7)
+
+
+@unittest.skipUnless(ros_node is not None, 'Requires the Jazzy vision environment')
+class RobotStatusTest(unittest.TestCase):
+    def setUp(self):
+        self.node = SimpleNamespace(guard=ResumeGuard(), robot_state=None, get_logger=Mock())
+        self.hand = SimpleNamespace(x=0.3, y=0.4, handedness=1)
+
+    def status(self, state):
+        from std_msgs.msg import String
+        ros_node.HandStateNode.on_robot_status(self.node, String(data='{"state": "%s"}' % state))
+
+    def test_bridge_leaving_running_disarms_so_one_shaka_resumes(self):
+        self.status("READY")
+        self.assertTrue(self.node.guard.arm(self.hand))
+        self.status("READY")  # activation still on its way to the bridge: stays armed
+        self.assertTrue(self.node.guard.armed)
+        self.status("RUNNING")
+        self.status("RUNNING")
+        self.assertTrue(self.node.guard.armed)
+        self.status("READY")  # input gap or stop on the bridge side
+        self.assertFalse(self.node.guard.armed)
+
+    def test_bad_status_is_ignored(self):
+        from std_msgs.msg import String
+        self.assertTrue(self.node.guard.arm(self.hand))
+        ros_node.HandStateNode.on_robot_status(self.node, String(data="not json"))
+        self.assertTrue(self.node.guard.armed)

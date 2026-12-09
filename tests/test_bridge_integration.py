@@ -157,22 +157,29 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.feed(HandState.MODE_MOVE, hold=False)
         self.assertEqual(len(self.trajectories), 4)
 
-    def test_camera_loss_stops_even_when_raw_hold_messages_continue(self):
-        self.activate_and_move()
-        self.wait_for(lambda: self.bridge.gate.fault is not None, lambda: self.feed(camera=False))
-        self.assertEqual(self.bridge.gate.fault.reason, 'HAND_INPUT_TIMEOUT')
-        self.wait_for(lambda: len(self.trajectories) == 3)
-        # The incoming HOLD replaces movement first; the watchdog then sends
-        # its own hold when it latches STOPPED.
+    def assert_gap_holds_then_new_activation_resumes(self, old_activation):
+        # An input gap holds the arm and returns to READY: no latched fault, no panel reset,
+        # an activation from before the gap cannot resume, a new one (shaka) does.
+        self.assertIsNone(self.bridge.gate.fault)
         self.assert_hold()
+        self.activation_pub.publish(Header(stamp=old_activation))
+        self.feed()
+        self.assertEqual(self.bridge.gate.state.value, 'READY')
+        self.activate_and_move()
 
-    def test_command_loss_stops_despite_fresh_camera(self):
+    def test_camera_loss_holds_and_waits_for_new_activation(self):
         self.activate_and_move()
-        self.wait_for(lambda: self.bridge.gate.fault is not None,
+        old_activation = self.stamp()
+        self.wait_for(lambda: self.bridge.gate.state.value == 'READY', lambda: self.feed(camera=False))
+        self.assert_gap_holds_then_new_activation_resumes(old_activation)
+
+    def test_command_loss_holds_despite_fresh_camera(self):
+        self.activate_and_move()
+        old_activation = self.stamp()
+        self.wait_for(lambda: self.bridge.gate.state.value == 'READY',
                       lambda: self.feed(HandState.MODE_MOVE, commands=False))
-        self.assertEqual(self.bridge.gate.fault.reason, 'COMMAND_INPUT_TIMEOUT')
         self.wait_for(lambda: len(self.trajectories) == 2)
-        self.assert_hold()
+        self.assert_gap_holds_then_new_activation_resumes(old_activation)
 
     def test_stop_reset_and_new_activation_reject_queued_events(self):
         self.activate_and_move()
@@ -216,8 +223,8 @@ class BridgeIntegrationTest(unittest.TestCase):
             self.cmd_pub.publish(repeated)
             self.feed(HandState.MODE_HOLD, commands=False)
 
-        self.wait_for(lambda: self.bridge.gate.fault is not None, replay)
-        self.assertEqual(self.bridge.gate.fault.reason, 'COMMAND_INPUT_TIMEOUT')
+        self.wait_for(lambda: self.bridge.gate.state.value == 'READY', replay)
+        self.assertIsNone(self.bridge.gate.fault)
         self.assert_hold()
 
     def test_idle_cancels_an_earlier_activation_delivered_late(self):

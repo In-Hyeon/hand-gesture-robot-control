@@ -48,6 +48,7 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 - 필터 전 원본 위치는 /hand/raw (geometry_msgs/PointStamped, 같은 stamp·단위, 손이 잡힌 프레임만)로 따로 낸다.
   필터를 켠 채 rosbag2로 녹화해도 원본이 남는다. 제어에는 쓰지 않는다 (hand_teleop_msgs/README.md).
 """
+import json
 import math
 from collections import deque
 import sys
@@ -60,7 +61,7 @@ from geometry_msgs.msg import PointStamped
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from std_srvs.srv import Trigger
 
 from hand_teleop_msgs.msg import HandState
@@ -153,6 +154,10 @@ class HandStateNode(Node):
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
         self.pub = self.create_publisher(HandState, "/hand/state", qos)
         self.activation_pub = self.create_publisher(Header, "/hand/activated", qos)
+        # 브리지가 조작(RUNNING)을 끝내면(입력 끊김·정지) 인식도 해제해서 샤카 한 번으로 다시 시작하게 한다.
+        # 안 하면 인식은 조작 중으로 남아 첫 샤카가 '정지'로 읽혀 샤카를 두 번 해야 한다.
+        self.robot_state = None
+        self.create_subscription(String, "/robot_safety/status", self.on_robot_status, 1)
         self.raw_pub = self.create_publisher(PointStamped, "/hand/raw", qos)
 
         self.cap = open_camera(self.cam, self.width, self.height, self.fps_req)
@@ -214,6 +219,16 @@ class HandStateNode(Node):
         response.message = "armed" if response.success else "no hand: show your hand first"
         self.get_logger().info(f"/hand/activate: {response.message}")
         return response
+
+    def on_robot_status(self, msg):
+        try:
+            state = json.loads(msg.data).get("state")
+        except (ValueError, AttributeError):
+            return
+        prev, self.robot_state = self.robot_state, state
+        if prev == "RUNNING" and state != "RUNNING" and self.guard.armed:
+            self.guard.disarm(f"robot {state}")
+            self.get_logger().info(f"robot left RUNNING ({state}): disarmed, shaka to resume")
 
     def publish_activation(self):
         # 브리지는 직전 IDLE 프레임보다 늦은 활성화만 받는다. use_sim_time이면 시계가 루프마다 한 번만
