@@ -9,16 +9,21 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
-STATE_LABELS = {"READY": "조종 대기", "RUNNING": "조종 활성화됨", "STOPPED": "정지됨"}
+STATE_LABELS = {"WAITING_FOR_MODEL": "로봇 모델 수신 대기", "READY": "조종 대기",
+                "RUNNING": "조종 활성화됨", "STOPPED": "정지됨"}
 FAULT_LABELS = {
     "OPERATOR_STOP": "사용자가 정지함",
     "HAND_INPUT_TIMEOUT": "카메라 입력 연결이 끊김",
+    "COMMAND_INPUT_TIMEOUT": "새 프레임의 로봇 명령 수신이 끊김",
+    "ROS_CLOCK_RESET": "ROS 시계가 이전 시각으로 돌아감",
+    "HAND_CLOCK_RESET": "손 인식 메시지 시각이 초기화됨",
+    "HOLD_DISPATCH_FAILED": "자세 유지 명령을 보내지 못함",
     "JOINT_FEEDBACK_TIMEOUT": "관절 상태 수신이 끊김",
     "JOINT_CLOCK_RESET": "관절 상태 시각이 초기화됨",
     "STALE_JOINT_FEEDBACK": "오래된 관절 상태가 들어옴",
     "INVALID_JOINT_FEEDBACK": "잘못된 관절 상태가 들어옴",
     "INVALID_HAND_STATE": "잘못된 손 인식 상태가 들어옴",
-    "INVALID_INPUT": "잘못된 손 좌표가 들어옴",
+    "INVALID_INPUT": "손 좌표 또는 로봇 목표 좌표가 잘못됨",
     "INVALID_COMMAND": "잘못된 이동 명령이 들어옴",
     "JOINT_JUMP": "관절 각도가 급격히 변함",
     "JOINT_LIMIT_EXCEEDED": "관절이 허용 각도를 벗어남",
@@ -77,10 +82,12 @@ def main():
         stop_client = node.create_client(Trigger, namespace + "/stop")
         reset_client = node.create_client(Trigger, namespace + "/reset")
         gazebo_demo = node.declare_parameter("gazebo_demo", False).value
-        if gazebo_demo:
+        hand_start = node.declare_parameter("hand_start", False).value
+        if gazebo_demo or hand_start:
             hand_client = node.create_client(Trigger, "/hand/activate")
-            control_client = node.create_client(Trigger, "/safety_mock/activate")
             feedback.set("카메라에 한 손을 보여준 뒤 ‘조종 시작’을 누르세요.")
+        if gazebo_demo:
+            control_client = node.create_client(Trigger, "/safety_mock/activate")
         controller_state = None
         start_request = 0
 
@@ -140,7 +147,7 @@ def main():
                 feedback.set("먼저 ‘정지 해제’를 누르세요." if controller_state == "STOPPED"
                              else "제어기 연결을 기다리는 중입니다.")
                 return
-            if not control_client.service_is_ready():
+            if gazebo_demo and not control_client.service_is_ready():
                 feedback.set("가제보 제어기에 연결할 수 없습니다.")
                 return
             start_request += 1
@@ -156,6 +163,8 @@ def main():
                     return
                 if not response.success:
                     feedback.set("카메라에 한 손을 보여준 뒤 ‘조종 시작’을 누르세요.")
+                elif not gazebo_demo:
+                    feedback.set("손 인식이 활성화됐습니다. 제어기 상태를 확인하세요.")
                 elif controller_state == "RUNNING":
                     feedback.set(started)
                 elif controller_state == "READY":
@@ -164,14 +173,16 @@ def main():
             request(hand_client, "손 인식 시작", hand_ready)
 
         def stop():
-            safety_action(stop_client, "정지", "정지 요청을 보냈습니다.", "정지 요청 전송에 실패했습니다.")
+            safety_action(stop_client, "정지", "정지 요청을 보냈습니다.", "제어기 정지 미확인. 위의 상태를 확인하세요.")
 
         def reset():
             safety_action(reset_client, "정지 해제", "정지가 해제됐습니다. 다시 시작할 수 있습니다.",
                           "정지가 해제되지 않았습니다. 위의 상태와 카메라 연결을 확인하세요.")
 
         build_panel(window, stop, reset, status, feedback,
-                    start=start if gazebo_demo else None)
+                    start=start if gazebo_demo or hand_start else None)
+        if hand_start and not gazebo_demo:
+            window.title("로봇 안전 제어")
 
         def spin():
             if rclpy.ok():

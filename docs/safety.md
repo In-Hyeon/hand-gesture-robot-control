@@ -1,60 +1,41 @@
 # 팔 안전 제어
 
-안전 모듈은 기존 IK 노드 안에서 실행된다. `/hand/state`의 0.2초 통신 감시, HOLD 처리와 기준점 재설정은 기존 제어부가 담당한다. `hand_teleop.safety`는 ROS 없이 실행되며 로봇별 STOP 동작은 제어기가 전달한다.
+안전 모듈은 최종 `JointTrajectory`를 발행하는 팀 `bridge_node` 안에서 실행된다. 성수 님의 명령 노드가 IK, HOLD → MOVE 기준점 재설정과 기존 0.2초 입력 감시를 담당한다. `hand_teleop.safety`는 ROS 없이 실행된다.
 
 | 상태 | 의미 | 다음 전이 |
 | --- | --- | --- |
 | `READY` | 조작 대기, 움직임 발행 차단 | 최신 관절 피드백과 새 활성화 요청 → `RUNNING` |
-| `RUNNING` | 확인을 통과한 이동 명령만 발행 | 수동 정지 또는 안전 조건 위반 → `STOPPED` |
+| `RUNNING` | 확인을 통과한 이동 명령만 발행 | 정상 조작 해제(IDLE) → `READY`. 수동 정지 또는 안전 조건 위반 → `STOPPED` |
 | `STOPPED` | 정지 잠금, 첫 정지 사유 기록 | 유효한 입력·최신 관절 피드백·제어기 정지 확인 및 명시적인 RESET → `READY` |
 
 `STOPPED`는 **추가 이동 발행이 차단된 소프트웨어 상태**다. RESET은 새 활성화 권한을 부여하지 않는다. 기존 제어기의 정지 확인이 오지 않거나 정지 발행이 실패하면 RESET을 거부한다. 발행 실패는 상태에 표시하며 STOP을 다시 요청할 수 있다.
 
 ## 설정과 판단 기준
 
-- 실제 로봇은 팀 IK에 이미 전달된 전개된 `robot_description`(URDF)을 `SafetyConfig.from_file()`에 넘긴다. 설정 파일은 제어할 관절 이름, 피드백 만료 시간, 급변 판정 허용 오차와 선택적인 속도 상한을 지정한다. 대상 관절의 위치·속도 한계는 URDF가 기준이며 설정값은 속도 상한을 낮출 수 있다. 샘플 모델과 `config/safety_mock.json`의 값은 모의 제어기 전용이다.
+- 브리지는 `robot_description` 파라미터 또는 로봇 상태 발행기의 `/robot_description` 토픽에서 전개된 URDF를 읽는다. 실제 관절 이름, 피드백 토픽, 제어기 토픽을 `hand_to_robot/config/params.yaml`에 맞춘다. 관절 위치·속도 한계는 URDF가 기준이다. 샘플 모델과 `config/safety_mock.json`의 값은 모의 제어기 전용이다.
 - 완전한 관절 피드백의 최신성과 실제 관절 위치 범위를 확인한다. 같은 관절의 연속 피드백에서 `|Δ각도| > 최대 속도 × Δ시간 + 허용 오차`이면 `JOINT_JUMP`로 정지한다. `continuous` 관절은 ±π 래핑을 보정한다. 중복·역순 메시지는 피드백 만료 시간을 갱신하지 않는다. 샘플 기본 만료 시간은 0.5초다.
 - IK에서 사용할 좌표와 발행할 관절 위치·속도의 유한값을 확인한다. 여러 점이 들어 있는 궤적은 모든 점을 검사한다. 실제 발행 직전에도 입력과 관절 피드백의 최신성 및 동작 상태를 재확인한다. 비정상 입력으로 정지했다면 유효한 새 입력 표본이 들어온 뒤 RESET할 수 있다.
 - ROS 상태 토픽은 `/robot_safety/status`(`std_msgs/msg/String`의 JSON)이다. 상태, 최초 정지 사유·관련 관절, 단조 시계 기준 감지 시각, 관절 피드백 유효 여부와 정지 발행 결과를 제공한다. ROS 로그에도 최초 정지 사유가 남는다.
 
-## 기존 IK 노드 연결 예제
+## 팀 브리지에서 안전 제어
 
-기존 IK 노드에 아래 컴포넌트를 붙인다. `request_backend_halt`, `backend_halt_confirmed`, `hand_watchdog_is_fresh`, `send_checked_points`는 팀 제어기에 맞추는 연결 메서드다. 아래 코드는 연결 위치의 예시다.
+브리지를 시작하면 로봇 모델 로딩 중에도 정지 서비스를 호출할 수 있다. 이때 서비스는 즉시 움직임을 잠그고 정지 명령 전송이 보류됐다고 응답한다. 관절 피드백이 준비되면 자세 유지 명령을 보내며, 이후 정지 해제와 새 활성화가 필요하다.
 
-```python
-from hand_teleop.safety import JointCommand, SafetyConfig, SafetyGate
-from hand_teleop.safety_ros import SafetyROS
+- `bridge_node`는 `/robot/cmd_raw`의 관절 목표를 안전 모듈로 확인한 다음 `JointTrajectory`를 발행한다. 관절 피드백, 이동 발행과 안전 서비스는 한 스레드에서 처리한다.
+- `/hand/state`와 `/robot/cmd_raw`는 각각 원본 카메라 프레임 시각을 기준으로 0.2초 동안 감시한다. 새 프레임의 HOLD가 이어지면 대기한다. 손 상태가 끊기면 `HAND_INPUT_TIMEOUT`, 손 상태는 계속 오는데 명령이 끊기거나 같은 프레임만 반복되면 `COMMAND_INPUT_TIMEOUT`으로 정지한다.
+- MOVE/HEIGHT 명령은 같은 시각의 손 프레임을 확인한 뒤에만 보낸다. 명령이 손 프레임보다 먼저 도착하면 최신 명령 하나만 보관한다. IDLE보다 앞선 활성화 요청이 뒤늦게 도착해도 조종은 재개되지 않는다.
+- 한 점으로 보내는 관절 위치 궤적은 현재 측정 각도에서 목표까지의 각도 차가 `URDF 최대 속도 × time_from_start_s`를 넘으면 발행 전에 정지한다. 이 검사는 목표에 필요한 평균 속도를 확인한다. 실제 순간 속도와 제동 거리는 제어기 및 실물 시험에서 측정한다.
+- 이동 중 HOLD 또는 STOP이 들어오면 최신 관절 위치를 0속도 끝점으로 보낸다. 정상 HOLD는 한 번만 궤적을 교체하며, STOP은 새 이동을 잠근다. 관절 피드백이 유실되면 이동을 차단하고 정지 명령 실패를 상태에 남긴다. 유효한 관절 위치가 들어오면 자세 유지 명령을 다시 시도한다. 이미 제어기에 전달된 궤적의 반응과 정지 시간은 실제 제어기에서 확인해야 한다.
+- 정지 해제에는 유효한 양쪽 입력과 자세 유지 명령 뒤 연속된 관절 피드백이 필요하다. 피드백 유효 시간이 지나면 정지 관찰을 다시 시작한다. 시뮬레이터 시계가 역행하면 새 시각의 관절 피드백으로 자세 유지를 다시 요청한다. 샤카, 조종 시작 버튼(`/hand/activate`), 미리보기 `a` 키로 손 인식 활성화에 성공하면 인식 노드가 `/hand/activated`를 보낸다. 안전 상태가 조종 대기일 때 이 이벤트로 조종을 시작한다.
 
-# 기존 IK 노드의 초기화
-limits = SafetyConfig.from_file(robot_description, safety_config_path)
-self.safety_gate = SafetyGate(
-    limits, self.request_backend_halt, self.backend_halt_confirmed,
-    hand_input_ready=self.hand_watchdog_is_fresh,
-)
-self.safety_ros = SafetyROS(self, self.safety_gate)
-
-# 기존 /joint_states 구독 콜백 안에서 관절 피드백 전달
-self.safety_ros.observe_joint_state(joint_state_msg)
-
-# 기존 0.2초 손 입력 타임아웃이 만료될 때 호출
-self.safety_gate.stop("HAND_INPUT_TIMEOUT")
-
-# RESET 이후의 새 작업자 활성화 이벤트가 들어왔을 때만 호출
-accepted = self.safety_gate.activate()
-
-# 손이 검출된 새 표본이라면 STOPPED에서도 좌표가 회복됐는지 확인한다.
-valid_to_move = hand_detected and self.safety_gate.check_input((hand_x, hand_y))
-# IDLE/HOLD 처리와 기준점 갱신은 기존 IK가 담당한다.
-if valid_to_move and mode in (HandState.MODE_MOVE, HandState.MODE_HEIGHT):
-    # 기존 IK와 경로 계산을 사용한다. 발행 위치를 submit으로 감싼다.
-    points = [JointCommand(positions=point) for point in joint_positions_by_name]
-    self.safety_gate.submit(points, self.send_checked_points)
+```bash
+# Jazzy 환경 및 colcon 빌드 후, 로봇 모델과 관절 피드백이 있는 시뮬레이션
+ros2 launch hand_to_robot hand_to_robot.launch.py fake:=false robot:=true
+# 별도 터미널, 같은 ROS 도메인
+python3 -m hand_teleop.safety_panel --ros-args -p hand_start:=true
 ```
 
-- 모든 안전 서비스·피드백·이동 발행 콜백을 같은 직렬 실행 경로에 둔다. ROS에서는 단일 스레드 executor 또는 동일한 `MutuallyExclusiveCallbackGroup`을 사용한다. `submit()`의 콜백은 전달받은 검증 값으로 실제 명령을 구성하고, 다른 경로에서 이동을 발행하지 않는다. STOP 콜백은 실행 중인 긴 IK 콜백을 선점할 수 없으므로 실제 IK 연결 뒤 부하를 걸어 정지 요청 지연을 다시 측정한다.
-- 속도 스트리밍은 해당 제어기가 정의한 0속도·정지 명령을 발행한다. 궤적 액션은 진행 중인 goal을 취소하고, STOP 전에 전송되어 뒤늦게 승인된 goal도 취소한다. 취소 응답만으로 RESET을 허용하기 전에 종료·유지 상태를 확인한다. 원본의 [`ActionSlot`](https://github.com/j0300526-cmyk/p_silmu/blob/c82375b15f62c4354bb4b29a125eb8e985dd4e0b/src/omx_project/omx_teleop/omx_teleop/action_slot.py)은 이 비동기 순서의 참고 구현이다.
-- RESET 전에 남아 있던 `MOVE`를 활성화 이벤트로 사용하지 않는다. 명시적 활성화가 성공한 이후의 입력만 이동 계산에 사용한다. 입력이 끊겼던 경우에도 기존 조작부의 새 활성화 조건과 기준점 설정을 적용한다. 안전 모듈은 정상 HOLD를 고장으로 취급하지 않는다.
-- `hand_watchdog_is_fresh`에는 기존 0.2초 통신 감시의 현재 결과를 연결한다. 제어기가 정지해 있어도 최근에 유효한 손 메시지가 도착했는지 조회할 수 있어야 한다. HOLD/IDLE이라도 메시지 스트림이 정상이라면 통신은 유효하다. 콜백을 연결하지 않은 상태에서 `HAND_INPUT_TIMEOUT`으로 정지하면 RESET은 거부된다.
+안전 패널의 정지는 `/robot_safety/stop`, 정지 해제는 `/robot_safety/reset`을 호출한다. 시뮬레이션에서 활성화 전 `/robot_description`과 최신 `/joint_states`가 들어오고, 팔 컨트롤러가 지정한 궤적 토픽을 구독하는지 확인한다.
 
 ## 안전 제어 패널과 모의 실행
 
@@ -82,11 +63,13 @@ ros2 service call /robot_safety/stop std_srvs/srv/Trigger '{}'
 ros2 service call /robot_safety/reset std_srvs/srv/Trigger '{}'
 ```
 
-팀 통합 화면에서 **스페이스바는 정지 전용**이다. 정지 해제 뒤에는 **클러치 제스처** 또는 **조종 시작** 버튼으로만 조종을 다시 시작한다. 패널에 포커스가 있을 때 빨간 **정지** 버튼과 스페이스바는 같은 ROS 서비스에 연결된다. **정지 해제** 버튼에 포커스가 있어도 스페이스바는 정지를 요청한다. 기존 손 인식 미리보기의 스페이스바 활성화 키는 인식부에서 별도로 변경한다. ROS 서비스를 통한 정지는 손 검출 여부와 관계없이 동작한다.
+관절 속도를 직접 보내는 모의 모드에서는 마지막 0이 아닌 명령 이후 0.2초 동안 새 명령이 없으면 0속도를 보내고 잠근다. 이 경우 먼저 새 시각이 붙은 유효한 명령(예를 들어 두 관절 모두 0속도)을 보내고 RESET한 뒤 다시 활성화한다.
+
+팀 통합 화면에서 **스페이스바는 정지 전용**이다. 정지 해제 뒤에는 **클러치 제스처** 또는 **조종 시작** 버튼으로 다시 조종을 시작한다. 미리보기의 `a`는 조종 시작과 같은 활성화이고, Space와 `x`는 손 인식을 해제하고 안전 정지를 요청한다. 패널에 포커스가 있을 때는 빨간 **정지** 버튼과 스페이스바가 같은 ROS 서비스를 호출한다. ROS 서비스를 통한 정지는 손 검출 여부와 관계없이 동작한다.
 
 ### 카메라 손 상태를 모의 제어기에 연결
 
-팀 IK가 준비되기 전, 같은 `ROS_DOMAIN_ID`의 `/hand/state`를 모의 제어기에 직접 연결할 수 있다. 기본 모의 실행 대신 메시지 패키지를 빌드하고 아래 옵션으로 실행한다.
+팀 브리지와 별도로 같은 `ROS_DOMAIN_ID`의 `/hand/state`를 모의 제어기에 직접 연결할 수 있다. 기본 모의 실행 대신 메시지 패키지를 빌드하고 아래 옵션으로 실행한다.
 
 ```bash
 # 저장소 루트, Ubuntu 24.04 / ROS 2 Jazzy
@@ -127,7 +110,7 @@ export ROS_DOMAIN_ID=188 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 python3 -m hand_teleop.safety_panel --ros-args -p gazebo_demo:=true
 ```
 
-정지 뒤에는 연결을 복구하고 **정지 해제**를 누른 다음 손을 보여주고 **조종 시작**을 클릭한다. Gazebo가 측정한 관절 속도가 정지 기준 이내이고 관절 피드백과 손 상태 메시지가 최신일 때 정지 해제를 허용한다. 손이 시야에서 사라져 인식만 해제되면 손을 다시 보여주고 **조종 시작**을 클릭한다. 브리지는 Gazebo 시계와 관절 피드백을 ROS로, 안전 검사를 마친 두 관절의 속도를 Gazebo로 전송한다. 이 모델의 관절은 데모용이며 팀 IK 통합과 실물 검증은 별도로 진행한다.
+정지 뒤에는 연결을 복구하고 **정지 해제**를 누른 다음 손을 보여주고 **조종 시작**을 클릭한다. Gazebo가 측정한 관절 속도가 정지 기준 이내이고 관절 피드백과 손 상태 메시지가 최신일 때 정지 해제를 허용한다. 손이 시야에서 사라져 인식만 해제되면 손을 다시 보여주고 **조종 시작**을 클릭한다. Gazebo 브리지는 시계와 관절 피드백을 ROS로, 안전 검사를 마친 두 관절의 속도를 Gazebo로 전송한다. 이 2축 모델의 측정값은 데모 결과로 기록하고, 팀 로봇 모델은 별도로 검증한다.
 
 Windows 중계는 초당 최대 24프레임을 전달한다. 인식이 잠깐 끊기면 최대 6프레임 및 0.3초 이내에서 HOLD가 유지된다. 같은 손이 직전 위치 근처에 다시 잡히면 새 기준점으로 이동을 이어간다. 손이 오래 사라지거나 조작 손의 좌우 라벨을 다시 확인할 수 없으면 **조종 시작**이 다시 필요하다. `/hand/state` 메시지 자체가 끊겼을 때는 0.2초 통신 타임아웃이 적용된다.
 
