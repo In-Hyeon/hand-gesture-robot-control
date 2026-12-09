@@ -48,6 +48,7 @@ rclpy는 이 파일에서만 import한다. 손 좌표 로직은 tracker.py(순�
 - 필터 전 원본 위치는 /hand/raw (geometry_msgs/PointStamped, 같은 stamp·단위, 손이 잡힌 프레임만)로 따로 낸다.
   필터를 켠 채 rosbag2로 녹화해도 원본이 남는다. 제어에는 쓰지 않는다 (hand_teleop_msgs/README.md).
 """
+import json
 import math
 from collections import deque
 import sys
@@ -57,9 +58,10 @@ from dataclasses import replace
 import cv2
 import rclpy
 from geometry_msgs.msg import PointStamped
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from std_srvs.srv import Trigger
 
 from hand_teleop_msgs.msg import HandState
@@ -125,6 +127,7 @@ class HandStateNode(Node):
                                  edge_margin=p("edge_margin", 0.08).value,
                                  lost_wait_s=p("lost_wait_s", 1.2).value)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
+        self.frame_stamp = None  # 마지막 프레임 획득 시각 (활성화 stamp가 이보다 늦어야 함)
         # 진단: 조작 중 손 속도별 프레임 수와 손 놓침 횟수(빠르게 움직이면 흐려져 놓침, 12/7). 종료 때 표로 출력
         self.spd_win: deque = deque()          # 최근 0.2초 조작 손 원본 위치 (t, x, y)
         self.spd_last: float | None = None     # 직전 프레임 손 속도 (정규화/초)
@@ -151,6 +154,10 @@ class HandStateNode(Node):
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
         self.pub = self.create_publisher(HandState, "/hand/state", qos)
         self.activation_pub = self.create_publisher(Header, "/hand/activated", qos)
+        # 브리지가 조작(RUNNING)을 끝내면(입력 끊김·정지) 인식도 해제해서 샤카 한 번으로 다시 시작하게 한다.
+        # 안 하면 인식은 조작 중으로 남아 첫 샤카가 '정지'로 읽혀 샤카를 두 번 해야 한다.
+        self.robot_state = None
+        self.create_subscription(String, "/robot_safety/status", self.on_robot_status, 1)
         self.raw_pub = self.create_publisher(PointStamped, "/hand/raw", qos)
 
         self.cap = open_camera(self.cam, self.width, self.height, self.fps_req)
@@ -213,12 +220,28 @@ class HandStateNode(Node):
         self.get_logger().info(f"/hand/activate: {response.message}")
         return response
 
+    def on_robot_status(self, msg):
+        try:
+            state = json.loads(msg.data).get("state")
+        except (ValueError, AttributeError):
+            return
+        prev, self.robot_state = self.robot_state, state
+        if prev == "RUNNING" and state != "RUNNING" and self.guard.armed:
+            self.guard.disarm(f"robot {state}")
+            self.get_logger().info(f"robot left RUNNING ({state}): disarmed, shaka to resume")
+
     def publish_activation(self):
-        self.activation_pub.publish(Header(stamp=self.get_clock().now().to_msg()))
+        # 브리지는 직전 IDLE 프레임보다 늦은 활성화만 받는다. use_sim_time이면 시계가 루프마다 한 번만
+        # 갱신돼 같은 바퀴의 프레임과 시각이 같아지므로(Gazebo에서 활성화 거부), 프레임보다 1ns 뒤로 찍는다.
+        now = self.get_clock().now()
+        if self.frame_stamp is not None and now <= self.frame_stamp:
+            now = self.frame_stamp + Duration(nanoseconds=1)
+        self.activation_pub.publish(Header(stamp=now.to_msg()))
 
     def step(self) -> bool:
         ok, frame = self.cap.read()
         stamp = self.get_clock().now()  # 프레임 획득 직후. 드라이버 버퍼 지연은 240fps 촬영으로 따로 잰다
+        self.frame_stamp = stamp
         if not ok:
             # 발행하지 않는다: 제어부가 0.2초 끊김으로 "인식부 이상"을 감지해야 한다.
             # 카메라가 빠졌을 때 CPU를 100% 쓰며 헛도는 것을 막으려고 잠깐 쉰다.
@@ -555,9 +578,12 @@ def main(args=None):
     node = HandStateNode()
     try:
         # 카메라 read()가 프레임 주기를 정하므로 타이머 대신 직접 루프를 돈다. 파라미터 등 콜백은 spin_once로 처리.
+        # spin_once는 콜백 하나만 처리하므로 여러 번 돈다: use_sim_time이면 /clock(200Hz)을 제때 처리해야
+        # 시계가 가고, 못 하면 연속 프레임에 같은 stamp가 찍혀 브리지가 중복으로 버린다(Gazebo 입력 끊김).
         while rclpy.ok():
             node.step()
-            rclpy.spin_once(node, timeout_sec=0)
+            for _ in range(5):
+                rclpy.spin_once(node, timeout_sec=0)
     except KeyboardInterrupt:
         pass
     finally:

@@ -110,10 +110,22 @@ class BridgeNode(Node):
             self.gate.reset_feedback_clock()
             self.last_ros_time = ros_now
         self.last_ros_time = max(self.last_ros_time, ros_now)
-        now = time.monotonic()
-        if self.gate.state is State.RUNNING and now < self.hand_deadline and now >= self.command_deadline:
-            self.gate.stop('COMMAND_INPUT_TIMEOUT')
+        if self.gate.state is State.RUNNING and not self.inputs_ready():
+            reason = 'COMMAND_INPUT_TIMEOUT' if time.monotonic() < self.hand_deadline else 'HAND_INPUT_TIMEOUT'
+            self.input_gap(reason, ros_now)
         self.gate.poll()
+
+    def input_gap(self, reason, ros_now):
+        """Hand/command input gap: hold the arm and wait for a new activation (shaka) instead of a
+        latched STOP that needs a panel reset. Operator stops, limits and feedback faults still latch."""
+        self.pending_move = None
+        self.move_frames.clear()
+        self.pause(ros_now)  # holds the arm; if the hold cannot be sent this latches STOPPED
+        if self.gate.state is State.RUNNING:
+            self.activation_stamp = max(self.activation_stamp, ros_now)  # older activation events cannot resume
+            self.gate.deactivate()
+            self.get_logger().warn(f'{reason}: arm held, waiting for a new activation')
+            self.safety.publish_status()
 
     def fresh_stamp(self, stamp, now_ns):
         return stamp > 0 and -FUTURE_SKEW_NS <= now_ns - stamp < int(INPUT_TIMEOUT * 1e9)
