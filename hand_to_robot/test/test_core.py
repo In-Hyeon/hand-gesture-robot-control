@@ -343,8 +343,9 @@ if __name__ == '__main__':
 
 
 class EdgeDriveTest(unittest.TestCase):
-    """손이 화면 가장자리 띠 안에 머물면 그 방향으로 계속 움직인다 (조이스틱식).
-    배율 0.5면 가운데서 활성화한 손은 가장자리 전에 작업 공간 끝에 닿으므로, 가장자리 쪽에서 활성화한 경우를 본다."""
+    """화면을 좌우 절반으로 나눠 조작 손은 활성화한 쪽 절반을 쓴다. 손이 그 절반의 가장자리 띠(화면 끝·가운데
+    경계선·위·아래) 안에 머물면 그 방향으로 계속 움직인다 (조이스틱식). 배율 0.5면 손을 조금만 움직여도 작업 공간
+    끝에 닿으므로 속도를 보는 테스트는 작업 공간을 넓힌다."""
 
     def engage(self, x, y, **kw):
         g = CommandGenerator(fast(edge_speed=0.03, **kw))
@@ -357,10 +358,10 @@ class EdgeDriveTest(unittest.TestCase):
         cmd, _ = run(g, lambda i: hand(x=x, y=y), t0, int(secs / DT))
         return cmd.target
 
-    def test_center_hand_does_not_drift(self):
-        g = self.engage(CX, CY)
-        a = self.hold_at(g, CX, CY, 1.0)
-        b = self.hold_at(g, CX, CY, 1.0, t0=2.0)
+    def test_middle_of_half_does_not_drift(self):
+        g = self.engage(0.75, CY)
+        a = self.hold_at(g, 0.75, CY, 1.0)
+        b = self.hold_at(g, 0.75, CY, 1.0, t0=2.0)
         for u, v in zip(a, b):
             self.assertAlmostEqual(u, v, places=6)
 
@@ -381,10 +382,24 @@ class EdgeDriveTest(unittest.TestCase):
         self.assertAlmostEqual(back[1] - end[1], 0.08, delta=0.002)
 
     def test_bottom_edge_moves_back_and_half_depth_is_half_speed(self):
-        g = self.engage(CX, 0.675)                             # 아래쪽 띠(0.60~0.75) 절반 깊이
-        a = self.hold_at(g, CX, 0.675, 1.0)
-        b = self.hold_at(g, CX, 0.675, 1.0, t0=2.0)
+        g = self.engage(0.75, 0.70)                            # 아래쪽 띠(0.65~0.75) 절반 깊이
+        a = self.hold_at(g, 0.75, 0.70, 1.0)
+        b = self.hold_at(g, 0.75, 0.70, 1.0, t0=2.0)
         self.assertAlmostEqual(b[0] - a[0], -0.015, delta=0.002)  # 손 아래 = 로봇 뒤(-x)
+        self.assertAlmostEqual(b[1], a[1], places=6)
+
+    def test_center_line_is_the_inner_edge_of_the_control_half(self):
+        # 오른손 조작 = 사용자 오른쪽 절반 = 영상 왼쪽 절반(0~0.5). 가운데 경계선 쪽 띠(0.4~0.5)에 손을 두면
+        # 사용자 왼쪽(로봇 +y)으로 계속 이동
+        g = self.engage(0.25, CY, ws_max=(0.20, 0.5, 0.12))
+        a = self.hold_at(g, 0.45, CY, 1.0)
+        b = self.hold_at(g, 0.45, CY, 1.0, t0=2.0)
+        self.assertAlmostEqual(b[1] - a[1], 0.015, delta=0.002)  # 띠 절반 깊이 = 절반 속도
+        # 같은 영상 위치라도 오른쪽 절반(0.5~1)에서 활성화했다면 가운데 경계선은 반대쪽 끝이다
+        g2 = self.engage(0.75, CY, ws_min=(0.10, -0.5, 0.02))
+        a2 = self.hold_at(g2, 0.55, CY, 1.0)
+        b2 = self.hold_at(g2, 0.55, CY, 1.0, t0=2.0)
+        self.assertAlmostEqual(b2[1] - a2[1], -0.015, delta=0.002)
 
     def test_edge_speed_zero_turns_it_off(self):
         g = self.engage(0.10, CY)

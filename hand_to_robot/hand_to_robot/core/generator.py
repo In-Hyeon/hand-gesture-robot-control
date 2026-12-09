@@ -48,9 +48,10 @@ class GenParams:
     gripper_lock_s: float = 0.6   # 그리퍼가 물리적으로 움직이는 시간. 답답하면 줄인다
     require_joint_state: bool = True  # True: 로봇 현재 자세를 알기 전에는 움직이지 않음
     arm: ArmModel = field(default_factory=ArmModel)
-    # 가장자리 이동(조이스틱식): 손이 화면 가장자리 띠 안에 들어가면 들어간 깊이에 비례해 기준점을
-    # 그 방향으로 계속 민다(최고 edge_speed). 화면 끝에 닿아 더 갈 곳이 없을 때 계속 움직이게 한다.
-    edge_band: float = 0.15       # 띠 폭 [영상 너비 비율]
+    # 가장자리 이동(조이스틱식): 화면을 좌우 절반으로 나눠 조작 손은 활성화한 쪽 절반을 쓴다. 손이 그 절반의
+    # 가장자리 띠(바깥 화면 끝·가운데 경계선·위·아래) 안에 들어가면 들어간 깊이에 비례해 기준점을 그 방향으로
+    # 계속 민다(최고 edge_speed). 공간 끝에 닿아 더 갈 곳이 없을 때 계속 움직이게 한다.
+    edge_band: float = 0.10       # 띠 폭 [영상 너비 비율]
     edge_speed: float = 0.03      # [m/s] 띠 끝에서의 속도. 0 이면 끔
     frame_h: float = 0.75         # 영상 높이 / 너비 (x, y 모두 너비로 정규화, 640x480)
 
@@ -97,6 +98,7 @@ class CommandGenerator:
         self.last_t: Optional[float] = None
         self.state = 'WAIT_JOINT_STATE'
         self.clamped = False
+        self.half = (0.0, 1.0)    # 조작 손이 쓰는 화면 절반 (영상 x 범위, 활성화 때 정함)
 
     # ------------------------------------------------------------------
     def update(self, hand: Optional[HandInput], now: float,
@@ -135,6 +137,8 @@ class CommandGenerator:
         fresh = not self.engaged
         if fresh and ee_xyz is not None:
             self._init_pose(ee_xyz, joints_meas)      # 조작 시작 시 실제 자세로 재동기화
+        if fresh:
+            self.half = (0.0, 0.5) if hand.x < 0.5 else (0.5, 1.0)  # 활성화한 쪽 절반이 조작 공간
         if fresh or hand.mode != self.cur_mode or self.relatch:
             self.hand_ref = (hand.x, hand.y)           # (손 x,y, 로봇 위치)를 새 기준점으로 -> 점프 방지
             self.robot_ref = self.target
@@ -200,7 +204,8 @@ class CommandGenerator:
         def depth(v, hi):  # 낮은 쪽 띠면 음수, 높은 쪽 띠면 양수, 띠 밖이면 0
             return (max(0.0, v - (hi - p.edge_band)) - max(0.0, p.edge_band - v)) / p.edge_band
 
-        ex = max(-1.0, min(1.0, depth(hand.x, 1.0)))
+        lo, hi = self.half
+        ex = max(-1.0, min(1.0, depth(hand.x - lo, hi - lo)))  # 절반 안 좌표로: 가운데 경계선도 가장자리
         ey = max(-1.0, min(1.0, depth(hand.y, p.frame_h)))
         if ex == 0.0 and ey == 0.0:
             return

@@ -23,7 +23,7 @@ class PreviewKeysTest(unittest.TestCase):
             publish_activation=Mock(), get_logger=Mock(), other_until=None, two_since=None,
             preview_stop_client=client, preview_stop_future=None, gesture=None,
             tracker=SimpleNamespace(others=[], hands=[]), n=20, last_overlap=-1,
-            spd_last=None, spd_warn_t=-1.0, speed_warn=180.0,
+            spd_last=None, spd_warn_t=-1.0, speed_warn=180.0, edge_band=0.10, ctrl_half=None,
             filter=SimpleNamespace(name="stateaware"),
             gestures=SimpleNamespace(cfg=SimpleNamespace(gripper_hand="control")))
         self.node.on_preview_key = lambda key: ros_node.HandStateNode.on_preview_key(self.node, key)
