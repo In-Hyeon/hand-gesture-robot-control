@@ -578,9 +578,12 @@ def main(args=None):
     node = HandStateNode()
     try:
         # 카메라 read()가 프레임 주기를 정하므로 타이머 대신 직접 루프를 돈다. 파라미터 등 콜백은 spin_once로 처리.
+        # spin_once는 콜백 하나만 처리하므로 여러 번 돈다: use_sim_time이면 /clock(200Hz)을 제때 처리해야
+        # 시계가 가고, 못 하면 연속 프레임에 같은 stamp가 찍혀 브리지가 중복으로 버린다(Gazebo 입력 끊김).
         while rclpy.ok():
             node.step()
-            rclpy.spin_once(node, timeout_sec=0)
+            for _ in range(5):
+                rclpy.spin_once(node, timeout_sec=0)
     except KeyboardInterrupt:
         pass
     finally:
