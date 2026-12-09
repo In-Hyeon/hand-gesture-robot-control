@@ -135,6 +135,8 @@ class HandStateNode(Node):
         self.spd_losses: dict[int, int] = {}   # 속도 구간 → 그 속도에서 손을 놓친 횟수
         # 미리보기 속도 경고: 이보다 빠르면 "too fast". 12/7 측정에서 200px/s 미만은 놓침 0, 250px/s부터 놓침
         self.speed_warn = p("speed_warn", 180.0).value   # px/s (640px 영상 기준)
+        self.edge_band = p("edge_band", 0.10).value  # 미리보기 표시용: command_node edge_band와 같게
+        self.ctrl_half = None  # 조작 손이 쓰는 화면 절반 (활성화 때 손이 있던 쪽, 미리보기 표시용)
         self.spd_warn_t = -1.0                 # 마지막으로 빠른 속도를 본 시각 (경고를 잠깐 유지)
         self.hold_once = False  # 활성화 직후 한 프레임 HOLD (제어부 기준점 재설정)
         self.one_since = None   # auto_resume: 화면에 손이 하나만 보이기 시작한 시각
@@ -442,6 +444,20 @@ class HandStateNode(Node):
                 cv2.circle(frame, (int(msg.x * w), int(msg.y * w)), 6, (0, 255, 0), -1)
             else:
                 cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 12, gray, 2)
+        # 조작 공간: 화면을 좌우 절반으로 나눈다(가운데 흰 선). 조작 중이면 조작 손 쪽 절반의 가장자리 이동 띠를
+        # 노란 선으로 표시(선 바깥에 손을 두면 로봇이 그 방향으로 천천히 계속 움직인다, command_node edge_speed)
+        cv2.line(frame, (w // 2, 0), (w // 2, h), (255, 255, 255), 2)
+        if not armed:
+            self.ctrl_half = None
+        elif self.ctrl_half is None and hand is not None:
+            self.ctrl_half = (0.0, 0.5) if hand.x < 0.5 else (0.5, 1.0)
+        if self.ctrl_half is not None and self.edge_band > 0:
+            lo, hi = self.ctrl_half
+            b, yel = self.edge_band, (0, 220, 255)
+            for xv in (lo + b, hi - b):
+                cv2.line(frame, (int(xv * w), 0), (int(xv * w), h), yel, 1, cv2.LINE_AA)
+            for yv in (b, h / w - b):
+                cv2.line(frame, (int(lo * w), int(yv * w)), (int(hi * w), int(yv * w)), yel, 1, cv2.LINE_AA)
         frame = cv2.flip(frame, 1)
         mode = {v: k.upper() for k, v in MODES.items()}[msg.mode]
         lock = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
