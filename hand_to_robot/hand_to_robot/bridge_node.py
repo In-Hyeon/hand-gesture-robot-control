@@ -278,6 +278,10 @@ class BridgeNode(Node):
     def on_feedback(self, message):
         if self.gate is None:
             return
+        if self.get_clock().now().nanoseconds == 0:
+            # use_sim_time and no /clock yet: our time is 0, so every sample would look stale and latch a STOP
+            # at startup (Gazebo). Real time is never 0.
+            return
         self.poll_safety()
         previous = self.feedback if self.gate.feedback_ready else None
         if not self.safety.observe_joint_state(message):
