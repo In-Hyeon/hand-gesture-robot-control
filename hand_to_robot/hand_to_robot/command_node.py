@@ -23,30 +23,33 @@ class CommandNode(Node):
         super().__init__('command_node')
         d = self.declare_parameter
         d('rate_hz', 30.0)
-        d('frame_id', 'base_link')                       # TODO: 실제 로봇 베이스 프레임으로 확인
-        d('joint_names', ['joint1', 'joint2', 'joint3', 'joint4', 'joint5'])  # TODO: 실제 이름 확인
+        d('frame_id', 'link0')                           # omx_f URDF 의 베이스 링크 (world 와 일치)
+        d('joint_names', ['joint1', 'joint2', 'joint3', 'joint4', 'joint5'])  # omx_f URDF/컨트롤러 설정 확인됨
         d('rotation', [0., 1., 0., -1., 0., 0., 0., 0., 1.])
         d('mirror_x', True)
         d('gain_xy', 0.5)
         d('gain_z', 0.4)
-        d('ws_min', [0.10, -0.20, 0.03])
-        d('ws_max', [0.30, 0.20, 0.30])
+        gp = GenParams()
+        d('ws_min', list(gp.ws_min))
+        d('ws_max', list(gp.ws_max))
         d('max_speed', 0.10)
         d('max_joint_speed', 1.0)
         d('timeout_s', 0.2)
-        d('home_xyz', [0.20, 0.0, 0.15])
+        d('home_xyz', list(gp.home_xyz))
         d('gripper_lock_s', 0.6)
         d('require_joint_state', True)
-        d('arm.base_height', 0.077)
-        d('arm.l2', 0.130)
-        d('arm.l3', 0.124)
-        d('arm.tool', 0.126)
-        d('arm.tool_pitch', 0.0)
-        d('arm.sign', [1.0, 1.0, 1.0])
-        d('arm.offset', [0.0, 0.0, 0.0])
+        a = ArmModel()                       # 기본값은 omx_f URDF 에서 가져온 값 (kinematics.py 참고)
+        d('arm.base_x', a.base_x)
+        d('arm.base_height', a.base_height)
+        d('arm.l2', a.l2)
+        d('arm.l3', a.l3)
+        d('arm.tool', a.tool)
+        d('arm.tool_pitch', a.tool_pitch)    # 수직 하향 (-pi/2)
+        d('arm.sign', list(a.sign))
+        d('arm.offset', list(a.offset))
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
-        arm = ArmModel(base_height=g('arm.base_height'), l2=g('arm.l2'), l3=g('arm.l3'),
+        arm = ArmModel(base_x=g('arm.base_x'), base_height=g('arm.base_height'), l2=g('arm.l2'), l3=g('arm.l3'),
                        tool=g('arm.tool'), tool_pitch=g('arm.tool_pitch'),
                        sign=tuple(g('arm.sign')), offset=tuple(g('arm.offset')))
         self.arm = arm

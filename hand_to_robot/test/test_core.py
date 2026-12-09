@@ -3,8 +3,9 @@ import unittest
 
 from hand_to_robot.core.generator import (CommandGenerator, GenParams, HandInput, MODE_HEIGHT,
                                           MODE_HOLD, MODE_IDLE, MODE_MOVE)
-from hand_to_robot.core.kinematics import ArmModel, ik
+from hand_to_robot.core.kinematics import ArmModel, fk, ik
 from hand_to_robot.core.scenario import PERIOD, demo_hand
+from hand_to_robot.core.trajectory import TrajectoryBuilder
 
 DT = 1.0 / 30.0
 CX, CY = 0.5, 0.375
@@ -44,21 +45,96 @@ class KinematicsTest(unittest.TestCase):
     def test_roundtrip(self):
         m = ArmModel()
         n = 0
-        for x in (0.12, 0.18, 0.24, 0.30):
-            for y in (-0.15, 0.0, 0.15):
-                for z in (0.05, 0.12, 0.20, 0.28):
+        for x in (0.08, 0.12, 0.16, 0.20, 0.24):
+            for y in (-0.10, 0.0, 0.10):
+                for z in (0.02, 0.06, 0.10, 0.14):
                     res = ik((x, y, z), m)
                     if res.clamped:
                         continue
                     n += 1
                     for a, b in zip(res.reached, (x, y, z)):
                         self.assertAlmostEqual(a, b, places=6)
-        self.assertGreater(n, 20)
+        self.assertGreater(n, 25)
 
     def test_unreachable_is_clamped_and_finite(self):
         res = ik((1.0, 0.0, 0.5), ArmModel())
         self.assertTrue(res.clamped)
         self.assertTrue(all(math.isfinite(v) for v in res.joints))
+
+
+def _T(x, y, z):
+    return [[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z], [0, 0, 0, 1]]
+
+
+def _R(axis, a):
+    c, s_ = math.cos(a), math.sin(a)
+    if axis == 'z':
+        return [[c, -s_, 0, 0], [s_, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    if axis == 'y':
+        return [[c, 0, s_, 0], [0, 1, 0, 0], [-s_, 0, c, 0], [0, 0, 0, 1]]
+    return [[1, 0, 0, 0], [0, c, -s_, 0], [0, s_, c, 0], [0, 0, 0, 1]]
+
+
+def _mul(A, B):
+    return [[sum(A[i][k] * B[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+
+
+def urdf_fk(q):
+    """omx_f URDF(omx_f_arm.urdf.xacro, omx_f.urdf.xacro)의 joint origin/axis 를 그대로 옮긴 독립 FK"""
+    M = _T(0, 0, 0)
+    for step in (_T(-0.01125, 0, 0.034), _R('z', q[0]), _T(0, 0, 0.0635), _R('y', q[1]),
+                 _T(0.0415, 0, 0.11315), _R('y', q[2]), _T(0.162, 0, 0), _R('y', q[3]),
+                 _T(0.0287, 0, 0), _R('x', q[4]), _T(0.09193, -0.0016, 0)):
+        M = _mul(M, step)
+    return (M[0][3], M[1][3], M[2][3]), (M[0][0], M[1][0], M[2][0])
+
+
+class UrdfModelTest(unittest.TestCase):
+    def test_fk_matches_urdf_chain(self):
+        import random
+        rnd = random.Random(1)
+        m = ArmModel()
+        for _ in range(300):
+            q = [rnd.uniform(-1.5, 1.5) for _ in range(4)] + [0.0]
+            p_urdf, _ = urdf_fk(q)
+            self.assertLess(math.dist(p_urdf, fk(q, m)), 0.002)   # 말단 y 1.6mm 오프셋은 모델에서 무시
+
+    def test_ik_result_through_urdf_chain_points_down(self):
+        m = ArmModel()
+        n = 0
+        for x in (0.10, 0.15, 0.20):
+            for y in (-0.08, 0.0, 0.08):
+                for z in (0.03, 0.08, 0.12):
+                    r = ik((x, y, z), m)
+                    if r.clamped:
+                        continue
+                    n += 1
+                    p, xdir = urdf_fk(r.joints)
+                    self.assertLess(math.dist(p, (x, y, z)), 0.002)
+                    self.assertAlmostEqual(xdir[2], -1.0, places=6)   # 말단이 수직 하향
+        self.assertGreater(n, 15)
+
+    def test_reach_matches_product_spec(self):
+        m = ArmModel()
+        self.assertAlmostEqual(m.l2 + m.l3 + m.tool, 0.40, delta=0.01)   # 제품 사양: 도달 거리 약 400mm
+
+    def test_default_workspace_is_fully_reachable_with_tool_down(self):
+        p = GenParams()
+        for x in (p.ws_min[0], p.ws_max[0]):
+            for y in (p.ws_min[1], 0.0, p.ws_max[1]):
+                for z in (p.ws_min[2], p.ws_max[2]):
+                    r = ik((x, y, z), p.arm)
+                    self.assertFalse(r.clamped, (x, y, z))
+        self.assertFalse(ik(p.home_xyz, p.arm).clamped)
+
+    def test_ik_joints_within_limits(self):
+        p = GenParams()
+        for x in (0.10, 0.16, 0.22):
+            for z in (0.02, 0.07, 0.12):
+                r = ik((x, 0.0, z), p.arm)
+                for v, (lo, hi) in zip(r.joints, p.arm.limits):
+                    self.assertGreaterEqual(v, lo - 1e-9)
+                    self.assertLessEqual(v, hi + 1e-9)
 
 
 class TeamRuleTest(unittest.TestCase):
@@ -110,7 +186,7 @@ class MappingTest(unittest.TestCase):
         g = engaged_gen()
         cmd, _ = run(g, lambda i: hand(x=CX - 0.1), 1.0, 5)       # 사용자 오른쪽으로 이동 = x 감소
         self.assertEqual(cmd.state, 'TRACKING')
-        self.assertAlmostEqual(cmd.target[1] - g.p.home_xyz[1], -0.05, places=4)
+        self.assertAlmostEqual(cmd.target[1] - g.p.home_xyz[1], -0.05, places=4)   # gain_xy 0.5 * 0.1
         self.assertAlmostEqual(cmd.target[0], g.p.home_xyz[0], places=4)
         self.assertAlmostEqual(cmd.target[2], g.p.home_xyz[2], places=4)
 
@@ -121,14 +197,14 @@ class MappingTest(unittest.TestCase):
 
     def test_screen_up_moves_forward(self):
         g = engaged_gen()
-        cmd, _ = run(g, lambda i: hand(y=CY - 0.1), 1.0, 5)
-        self.assertAlmostEqual(cmd.target[0] - g.p.home_xyz[0], 0.05, places=4)
+        cmd, _ = run(g, lambda i: hand(y=CY - 0.04), 1.0, 5)
+        self.assertAlmostEqual(cmd.target[0] - g.p.home_xyz[0], 0.02, places=4)
 
     def test_height_mode_uses_y_only(self):
         g = engaged_gen()
         run(g, lambda i: hand(mode=MODE_HEIGHT), 1.0, 2)           # MOVE -> HEIGHT: 기준점 재설정
-        cmd, _ = run(g, lambda i: hand(mode=MODE_HEIGHT, x=0.9, y=CY - 0.1), 1.1, 5)   # x 는 크게 바뀌어도 무시
-        self.assertAlmostEqual(cmd.target[2] - g.p.home_xyz[2], 0.04, places=4)
+        cmd, _ = run(g, lambda i: hand(mode=MODE_HEIGHT, x=0.9, y=CY - 0.04), 1.1, 5)   # x 는 크게 바뀌어도 무시
+        self.assertAlmostEqual(cmd.target[2] - g.p.home_xyz[2], 0.016, places=4)   # gain_z 0.4 * 0.04
         self.assertAlmostEqual(cmd.target[0], g.p.home_xyz[0], places=4)
         self.assertAlmostEqual(cmd.target[1], g.p.home_xyz[1], places=4)
 
@@ -238,6 +314,46 @@ class MiscTest(unittest.TestCase):
         g = CommandGenerator(fast())
         cmd, _ = run(g, lambda i: hand(mode=9), 0, 3)
         self.assertEqual((cmd.state, cmd.hold), ('HOLD', True))
+
+
+class TrajectoryBuilderTest(unittest.TestCase):
+    J = [0.1, -0.2, 0.3, 1.5, 0.0]
+
+    def test_ai_sends_six_joints_with_gripper_value(self):
+        b = TrajectoryBuilder(5, True, gripper_open=0.0, gripper_close=1.0)
+        self.assertEqual(b.build(False, self.J, 0.0), self.J + [0.0])
+        self.assertEqual(b.build(False, self.J, 1.0), self.J + [1.0])
+
+    def test_hold_without_gripper_change_sends_nothing(self):
+        b = TrajectoryBuilder(5, True, 0.0, 1.0)
+        b.build(False, self.J, 0.0)
+        self.assertIsNone(b.build(True, self.J, 0.0))
+        self.assertIsNone(b.build(True, [], 0.0))
+
+    def test_hold_with_gripper_change_still_sends_last_arm_pose(self):
+        # 그리퍼 전환 중에는 인식부가 HOLD 를 내므로, hold 여도 그리퍼 값이 바뀌면 궤적이 나가야 한다
+        b = TrajectoryBuilder(5, True, 0.0, 1.0)
+        b.build(False, self.J, 0.0)
+        self.assertEqual(b.build(True, self.J, 1.0), self.J + [1.0])
+        self.assertIsNone(b.build(True, self.J, 1.0))               # 같은 값은 다시 보내지 않음
+        self.assertEqual(b.build(True, [], 0.0), self.J + [0.0])    # 관절 목록이 비어 있으면 마지막 자세 사용
+
+    def test_first_message_value_is_not_a_change(self):
+        b = TrajectoryBuilder(5, True, 0.0, 1.0)
+        self.assertIsNone(b.build(True, [], 0.0))
+
+    def test_omx_f_variant_sends_five_joints_and_ignores_gripper(self):
+        b = TrajectoryBuilder(5, False, 0.0, 1.0)
+        self.assertEqual(b.build(False, self.J, 1.0), self.J)
+        self.assertIsNone(b.build(True, self.J, 0.0))
+
+    def test_unconfigured_gripper_is_reported(self):
+        self.assertFalse(TrajectoryBuilder(5, True, 0.0, 0.0).gripper_configured)
+        self.assertTrue(TrajectoryBuilder(5, True, 0.0, 0.3).gripper_configured)
+
+    def test_wrong_joint_count_is_not_sent(self):
+        b = TrajectoryBuilder(5, True, 0.0, 1.0)
+        self.assertIsNone(b.build(False, [0.0, 0.0], 0.0))
 
 
 class ScenarioTest(unittest.TestCase):

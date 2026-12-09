@@ -39,6 +39,13 @@ class BridgeNode(Node):
             raise ValueError('time_from_start_s must be positive and finite')
         self.duration_ns = round(duration * 1e9)
         self.duration = Duration(sec=self.duration_ns // 10**9, nanosec=self.duration_ns % 10**9)
+        self.use_gripper = bool(self.declare_parameter('use_gripper_joint', False).value)
+        self.gripper_name = self.declare_parameter('gripper_joint_name', 'gripper_joint_1').value
+        self.gripper_open = float(self.declare_parameter('gripper_open', 0.0).value)
+        self.gripper_close = float(self.declare_parameter('gripper_close', 0.0).value)
+        self.gripper_target = self.gripper_open
+        if self.use_gripper and self.gripper_open == self.gripper_close:
+            self.get_logger().warn('gripper_open == gripper_close: gripper will not move (not configured)')
         self.safety_config = {
             'arm_joint_names': self.names,
             'feedback_timeout_s': self.declare_parameter('feedback_timeout_s', 0.5).value,
@@ -185,8 +192,16 @@ class BridgeNode(Node):
             return
         self.command_stamp = stamp
         self.pending_move = None
+        gripper_changed = self.update_gripper(message.gripper_cmd)
         if message.hold:
             self.command_deadline = self.deadline(stamp, now)
+            if gripper_changed and self.gate.state is State.RUNNING:
+                # OMX-AI: the gripper joint is part of the arm trajectory, so a pinch that happens
+                # while recognition is in HOLD must still be sent (arm held in place + new gripper value).
+                try:
+                    self.publish_hold()
+                except Exception as exc:
+                    self.gate.stop('HOLD_DISPATCH_FAILED', str(exc))
             return
         target = message.target_xyz
         if not all(map(math.isfinite, (target.x, target.y, target.z))):
@@ -207,6 +222,16 @@ class BridgeNode(Node):
             self.pending_move = stamp, points
         else:
             self.try_move(stamp, points)
+
+    def update_gripper(self, cmd):
+        """gripper_cmd(0..1) -> gripper joint target. Returns True when the target changed."""
+        cmd = float(cmd)
+        if not self.use_gripper or not math.isfinite(cmd):
+            return False
+        target = self.gripper_open + (self.gripper_close - self.gripper_open) * min(max(cmd, 0.0), 1.0)
+        changed = target != self.gripper_target
+        self.gripper_target = target
+        return changed
 
     def try_move(self, stamp, points):
         if stamp not in self.move_frames or not self.gate.feedback_ready or self.feedback is None:
@@ -294,9 +319,18 @@ class BridgeNode(Node):
 
     def publish_trajectory(self, positions, velocities):
         stamp = self.get_clock().now()
+        names = list(self.names)
+        positions = list(positions)
+        velocities = list(velocities)
+        if self.use_gripper:
+            # The safety gate only knows the arm joints; the gripper joint is appended at publish time.
+            names.append(self.gripper_name)
+            positions.append(self.gripper_target)
+            if velocities:
+                velocities.append(0.0)
         message = JointTrajectory()
         message.header.stamp = stamp.to_msg()
-        message.joint_names = self.names
+        message.joint_names = names
         message.points = [JointTrajectoryPoint(positions=positions, velocities=velocities,
                                                 time_from_start=self.duration)]
         self.pub.publish(message)
