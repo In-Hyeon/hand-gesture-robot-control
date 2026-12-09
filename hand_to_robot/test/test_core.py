@@ -5,7 +5,6 @@ from hand_to_robot.core.generator import (CommandGenerator, GenParams, HandInput
                                           MODE_HOLD, MODE_IDLE, MODE_MOVE)
 from hand_to_robot.core.kinematics import ArmModel, fk, ik
 from hand_to_robot.core.scenario import PERIOD, demo_hand
-from hand_to_robot.core.trajectory import TrajectoryBuilder
 
 DT = 1.0 / 30.0
 CX, CY = 0.5, 0.375
@@ -314,46 +313,6 @@ class MiscTest(unittest.TestCase):
         g = CommandGenerator(fast())
         cmd, _ = run(g, lambda i: hand(mode=9), 0, 3)
         self.assertEqual((cmd.state, cmd.hold), ('HOLD', True))
-
-
-class TrajectoryBuilderTest(unittest.TestCase):
-    J = [0.1, -0.2, 0.3, 1.5, 0.0]
-
-    def test_ai_sends_six_joints_with_gripper_value(self):
-        b = TrajectoryBuilder(5, True, gripper_open=0.0, gripper_close=1.0)
-        self.assertEqual(b.build(False, self.J, 0.0), self.J + [0.0])
-        self.assertEqual(b.build(False, self.J, 1.0), self.J + [1.0])
-
-    def test_hold_without_gripper_change_sends_nothing(self):
-        b = TrajectoryBuilder(5, True, 0.0, 1.0)
-        b.build(False, self.J, 0.0)
-        self.assertIsNone(b.build(True, self.J, 0.0))
-        self.assertIsNone(b.build(True, [], 0.0))
-
-    def test_hold_with_gripper_change_still_sends_last_arm_pose(self):
-        # 그리퍼 전환 중에는 인식부가 HOLD 를 내므로, hold 여도 그리퍼 값이 바뀌면 궤적이 나가야 한다
-        b = TrajectoryBuilder(5, True, 0.0, 1.0)
-        b.build(False, self.J, 0.0)
-        self.assertEqual(b.build(True, self.J, 1.0), self.J + [1.0])
-        self.assertIsNone(b.build(True, self.J, 1.0))               # 같은 값은 다시 보내지 않음
-        self.assertEqual(b.build(True, [], 0.0), self.J + [0.0])    # 관절 목록이 비어 있으면 마지막 자세 사용
-
-    def test_first_message_value_is_not_a_change(self):
-        b = TrajectoryBuilder(5, True, 0.0, 1.0)
-        self.assertIsNone(b.build(True, [], 0.0))
-
-    def test_omx_f_variant_sends_five_joints_and_ignores_gripper(self):
-        b = TrajectoryBuilder(5, False, 0.0, 1.0)
-        self.assertEqual(b.build(False, self.J, 1.0), self.J)
-        self.assertIsNone(b.build(True, self.J, 0.0))
-
-    def test_unconfigured_gripper_is_reported(self):
-        self.assertFalse(TrajectoryBuilder(5, True, 0.0, 0.0).gripper_configured)
-        self.assertTrue(TrajectoryBuilder(5, True, 0.0, 0.3).gripper_configured)
-
-    def test_wrong_joint_count_is_not_sent(self):
-        b = TrajectoryBuilder(5, True, 0.0, 1.0)
-        self.assertIsNone(b.build(False, [0.0, 0.0], 0.0))
 
 
 class ScenarioTest(unittest.TestCase):

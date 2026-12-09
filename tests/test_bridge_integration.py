@@ -52,6 +52,8 @@ class BridgeStartupTest(unittest.TestCase):
 
 @unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')
 class BridgeIntegrationTest(unittest.TestCase):
+    PARAMS = []
+
     def setUp(self):
         rclpy.init(args=[])
         self.addCleanup(rclpy.try_shutdown)
@@ -60,6 +62,7 @@ class BridgeIntegrationTest(unittest.TestCase):
             Parameter('robot_description', value=URDF),
             Parameter('feedback_timeout_s', value=0.14),
             Parameter('time_from_start_s', value=0.05),
+            *self.PARAMS,
         ])
         self.addCleanup(self.bridge.destroy_node)
         self.probe = Node('bridge_integration_test')
@@ -101,7 +104,7 @@ class BridgeIntegrationTest(unittest.TestCase):
     def stamp(self):
         return self.probe.get_clock().now().to_msg()
 
-    def feed(self, mode=None, *, hold=True, camera=True, commands=True, joints=True, target=0.22):
+    def feed(self, mode=None, *, hold=True, camera=True, commands=True, joints=True, target=0.22, gripper=0.0):
         if mode is None:
             mode = HandState.MODE_IDLE
         stamp = self.stamp()
@@ -114,7 +117,7 @@ class BridgeIntegrationTest(unittest.TestCase):
                                             x=0.45, y=0.40))
         self.spin()
         if commands:
-            self.cmd_pub.publish(RobotCmd(header=Header(stamp=stamp), hold=hold,
+            self.cmd_pub.publish(RobotCmd(header=Header(stamp=stamp), hold=hold, gripper_cmd=gripper,
                                            joint_positions=[] if hold else [target, -0.08]))
         self.spin()
 
@@ -310,3 +313,44 @@ class BridgeIntegrationTest(unittest.TestCase):
             self.feed()
         self.assertEqual(self.bridge.gate.fault.reason, 'OPERATOR_STOP')
         self.assertTrue(self.call(self.reset))
+
+
+@unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')
+class BridgeGripperTest(unittest.TestCase):
+    """OMX-AI: the gripper joint rides at the end of the arm trajectory (use_gripper_joint)."""
+    PARAMS = [Parameter('use_gripper_joint', value=True), Parameter('gripper_open', value=1.0),
+              Parameter('gripper_close', value=0.0)] if rclpy is not None else []
+    setUp, spin, wait_for, stamp, feed = (BridgeIntegrationTest.setUp, BridgeIntegrationTest.spin,
+                                          BridgeIntegrationTest.wait_for, BridgeIntegrationTest.stamp,
+                                          BridgeIntegrationTest.feed)
+
+    def last(self):
+        return list(self.trajectories[-1].joint_names), list(self.trajectories[-1].points[0].positions)
+
+    def start(self):
+        self.activation_pub.publish(Header(stamp=self.stamp()))
+        self.wait_for(lambda: self.bridge.gate.state.value == 'RUNNING')
+        self.feed(HandState.MODE_MOVE, hold=False)
+        self.wait_for(lambda: bool(self.trajectories))
+        self.assertEqual(self.last(), (NAMES + ['gripper_joint_1'], [0.22, -0.08, 1.0]))
+
+    def test_gripper_change_during_hold_is_sent_once_with_arm_held(self):
+        self.start()
+        self.feed(HandState.MODE_HOLD, gripper=1.0)
+        self.wait_for(lambda: self.last()[1] == [0.12, -0.18, 0.0])  # feedback pose + closed gripper
+        sent = len(self.trajectories)
+        self.feed(HandState.MODE_HOLD, gripper=1.0)
+        self.assertEqual(len(self.trajectories), sent)  # same value is not resent
+        self.assertEqual(list(self.bridge.gate.config.joints), NAMES)  # safety gate checks arm joints only
+
+    def test_skipped_gripper_publish_is_retried(self):
+        self.start()
+        self.feed(HandState.MODE_HOLD)  # recognition HOLD: arm held, gripper still open
+        self.wait_for(lambda: self.last()[1] == [0.12, -0.18, 1.0])
+        publish_hold = self.bridge.publish_hold
+        self.bridge.publish_hold = lambda: False  # e.g. no joint feedback yet: nothing goes out
+        self.feed(HandState.MODE_HOLD, gripper=1.0)
+        self.assertEqual(self.last()[1], [0.12, -0.18, 1.0])
+        self.bridge.publish_hold = publish_hold
+        self.feed(HandState.MODE_HOLD, gripper=1.0)
+        self.wait_for(lambda: self.last()[1] == [0.12, -0.18, 0.0])
