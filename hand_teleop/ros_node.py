@@ -57,6 +57,7 @@ from dataclasses import replace
 import cv2
 import rclpy
 from geometry_msgs.msg import PointStamped
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Header
@@ -125,6 +126,7 @@ class HandStateNode(Node):
                                  edge_margin=p("edge_margin", 0.08).value,
                                  lost_wait_s=p("lost_wait_s", 1.2).value)
         self.hand_last = None  # 이번 프레임에 잡힌 손 (버튼 활성화 때 조작 손으로 지정)
+        self.frame_stamp = None  # 마지막 프레임 획득 시각 (활성화 stamp가 이보다 늦어야 함)
         # 진단: 조작 중 손 속도별 프레임 수와 손 놓침 횟수(빠르게 움직이면 흐려져 놓침, 12/7). 종료 때 표로 출력
         self.spd_win: deque = deque()          # 최근 0.2초 조작 손 원본 위치 (t, x, y)
         self.spd_last: float | None = None     # 직전 프레임 손 속도 (정규화/초)
@@ -214,11 +216,17 @@ class HandStateNode(Node):
         return response
 
     def publish_activation(self):
-        self.activation_pub.publish(Header(stamp=self.get_clock().now().to_msg()))
+        # 브리지는 직전 IDLE 프레임보다 늦은 활성화만 받는다. use_sim_time이면 시계가 루프마다 한 번만
+        # 갱신돼 같은 바퀴의 프레임과 시각이 같아지므로(Gazebo에서 활성화 거부), 프레임보다 1ns 뒤로 찍는다.
+        now = self.get_clock().now()
+        if self.frame_stamp is not None and now <= self.frame_stamp:
+            now = self.frame_stamp + Duration(nanoseconds=1)
+        self.activation_pub.publish(Header(stamp=now.to_msg()))
 
     def step(self) -> bool:
         ok, frame = self.cap.read()
         stamp = self.get_clock().now()  # 프레임 획득 직후. 드라이버 버퍼 지연은 240fps 촬영으로 따로 잰다
+        self.frame_stamp = stamp
         if not ok:
             # 발행하지 않는다: 제어부가 0.2초 끊김으로 "인식부 이상"을 감지해야 한다.
             # 카메라가 빠졌을 때 CPU를 100% 쓰며 헛도는 것을 막으려고 잠깐 쉰다.
