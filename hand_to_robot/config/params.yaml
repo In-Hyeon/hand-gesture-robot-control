@@ -44,6 +44,6 @@ bridge_node:
     robot_description_topic: /robot_description
     use_gripper_joint: true        # OMX-AI: 그리퍼(gripper_joint_1)가 같은 궤적에 포함. omx_f 는 false (launch 가 덮어씀)
     gripper_joint_name: gripper_joint_1
-    gripper_open: 0.0              # TODO: 열림 값 [rad]. 시뮬레이션에서 확인. 열림=닫힘이면 그리퍼는 움직이지 않음
-    gripper_close: 0.0             # TODO: 닫힘 값 [rad]
+    gripper_open: 1.0              # [rad] gripper_joint_1. ROBOTIS omx_f.srdf open=1, close=0, Gazebo 손 조작으로 확인(12/9). 실물 확인 전
+    gripper_close: 0.0             # [rad] 열림=닫힘이면 그리퍼는 움직이지 않음
     time_from_start_s: 0.15

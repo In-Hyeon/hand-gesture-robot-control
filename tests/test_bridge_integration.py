@@ -51,6 +51,23 @@ class BridgeStartupTest(unittest.TestCase):
 
 
 @unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')
+class BridgeSimClockStartTest(unittest.TestCase):
+    def test_feedback_before_first_sim_clock_does_not_latch_a_stop(self):
+        # Gazebo: joint_states (sim time ~300s) can arrive before the bridge has received /clock (time 0)
+        rclpy.init(args=[])
+        self.addCleanup(rclpy.try_shutdown)
+        node = BridgeNode(parameter_overrides=[Parameter('joint_names', value=NAMES),
+                                               Parameter('robot_description', value=URDF),
+                                               Parameter('use_sim_time', value=True)])
+        self.addCleanup(node.destroy_node)
+        self.assertEqual(node.get_clock().now().nanoseconds, 0)
+        sim = Time(nanoseconds=300_000_000_000).to_msg()
+        node.on_feedback(JointState(header=Header(stamp=sim), name=NAMES, position=[0.0, 0.0]))
+        self.assertIsNone(node.gate.fault)
+        self.assertEqual(node.gate.state.value, 'READY')
+
+
+@unittest.skipUnless(rclpy is not None, 'Build and source the Jazzy hand_to_robot workspace')
 class BridgeIntegrationTest(unittest.TestCase):
     PARAMS = []
 

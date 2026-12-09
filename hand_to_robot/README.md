@@ -74,7 +74,7 @@ ROS 없이 확인: `cd hand_to_robot && python3 -m unittest discover -s test -v`
 | 항목 | 현재값 | 확인 방법 |
 |---|---|---|
 | 로봇 구성 | **OMX-AI = omx_f_follower_ai** (팀 확인). 6관절 arm_controller(`gripper_joint_1` 포함), 입력 토픽 `/leader/joint_trajectory` (launch 파일 분석 기준, 이 구성의 시뮬레이션은 아직 실행 전). omx_f(비 AI)는 5관절 `/arm_controller/joint_trajectory` + 별도 `gripper_controller` 액션 | `omx_f_follower_ai_gazebo.launch.py` 로 `ros2 control list_controllers`, `ros2 topic list` 확인 |
-| 그리퍼 열림/닫힘 값 | `gripper_open`/`gripper_close` = 0.0/0.0 (미설정 → 그리퍼 안 움직임) | 시뮬레이션에서 `gripper_joint_1` 값 시험 후 입력 (실물은 작은 값부터) |
+| 그리퍼 열림/닫힘 값 | `gripper_open`/`gripper_close` = 1.0/0.0 (ROBOTIS `omx_f.srdf` open=1·close=0, Gazebo 손 조작으로 확인 12/9) | 실물에서 열림·닫힘 방향과 쥐는 힘 확인 (물체 없이 먼저) |
 | 사용자 축 → 로봇 축 | 사용자 오른쪽 = 로봇 -y, 위 = +x | 실제 배치. 반대면 `rotation` 부호 변경 |
 | 배율 | xy 0.5 m, z 0.4 m (영상 너비 1.0 당) | 연동하며 조정 (요청: gain_xy 는 크게 낮추지 않기) |
 | 그리퍼 잠금 | 0.6 s | 시뮬레이션에서 답답하면 줄인다 |
