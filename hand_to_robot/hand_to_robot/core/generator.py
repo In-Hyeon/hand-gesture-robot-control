@@ -52,7 +52,7 @@ class GenParams:
     # 가장자리 띠(바깥 화면 끝·가운데 경계선·위·아래) 안에 들어가면 들어간 깊이에 비례해 기준점을 그 방향으로
     # 계속 민다(최고 edge_speed). 공간 끝에 닿아 더 갈 곳이 없을 때 계속 움직이게 한다.
     edge_band: float = 0.10       # 띠 폭 [영상 너비 비율]
-    edge_speed: float = 0.03      # [m/s] 띠 끝에서의 속도. 0 이면 끔
+    edge_speed: float = 0.10      # [m/s] 띠 끝에서의 속도(= max_speed, 그 이상은 max_speed 에 막힘). 0 이면 끔
     frame_h: float = 0.75         # 영상 높이 / 너비 (x, y 모두 너비로 정규화, 640x480)
 
 
