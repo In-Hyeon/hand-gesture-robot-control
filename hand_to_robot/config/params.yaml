@@ -34,10 +34,12 @@ fake_hand_node:
 
 bridge_node:
   ros__parameters:
-    input_topic: /robot/cmd_raw    # 안전 모듈 연결 후 변경
+    input_topic: /robot/cmd_raw
     # 기본값은 OMX-AI(omx_f_follower_ai): launch 가 /leader/joint_trajectory 로 리매핑한 6관절 arm_controller
     arm_topic: /leader/joint_trajectory
-    arm_joint_names: [joint1, joint2, joint3, joint4, joint5]
+    joint_names: [joint1, joint2, joint3, joint4, joint5]   # 팔 관절만 (그리퍼 제외, 안전 게이트 기준)
+    joint_state_topic: /joint_states
+    robot_description_topic: /robot_description
     use_gripper_joint: true        # OMX-AI: 그리퍼(gripper_joint_1)가 같은 궤적에 포함. omx_f 는 false (launch 가 덮어씀)
     gripper_joint_name: gripper_joint_1
     gripper_open: 0.0              # TODO: 열림 값 [rad]. 시뮬레이션에서 확인. 열림=닫힘이면 그리퍼는 움직이지 않음
