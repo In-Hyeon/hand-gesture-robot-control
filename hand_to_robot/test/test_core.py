@@ -266,6 +266,45 @@ class MappingTest(unittest.TestCase):
                 self.assertLessEqual(abs(a - b), 1.0 * DT + 1e-9)
             prev, t = list(cmd.joints), t + DT
 
+    def test_joint_lead_waits_for_slow_arm(self):
+        # 팔이 안 따라오면(측정 자세 고정) 명령이 측정 자세보다 max_joint_lead 넘게 앞서지 않는다 (브리지 속도 정지 방지)
+        p = GenParams(max_speed=10.0, max_joint_speed=1.0, max_joint_lead=0.3, edge_speed=0.0)
+        g = CommandGenerator(p)
+        meas = [0.0, 0.1, -0.3, 0.3, 0.0]          # 수직 하향이 아닌 시작 자세
+        ee = fk(meas, p.arm)
+        t = 0.0
+        for i in range(60):
+            h = hand(x=0.5 + 0.005 * i, y=0.3)
+            h.rx_time = t
+            cmd = g.update(h, t, ee, meas)
+            t += DT
+        self.assertEqual(cmd.state, 'TRACKING')
+        lead = max(abs(a - b) for a, b in zip(cmd.joints, meas))
+        self.assertLessEqual(lead, 0.3 + 1e-9)
+        self.assertGreater(lead, 0.29)              # 멈춘 게 아니라 한도까지는 따라감
+
+    def test_hold_keeps_target_on_sagging_arm(self):
+        # 실물 팔이 명령보다 3cm 처져 있어도 HOLD(그리퍼 전환) 뒤 목표가 처진 자세로 내려가지 않는다. IDLE 뒤엔 다시 맞춘다
+        p = GenParams(max_speed=10.0, max_joint_speed=100.0, max_joint_lead=0.0, edge_speed=0.0, gripper_lock_s=0.0)
+        g = CommandGenerator(p)
+        t = [0.0]
+        def step(mode, sag=0.03):
+            h = hand(mode=mode); h.rx_time = t[0]
+            meas = ik(g.target, p.arm).joints if g.target else ik(p.home_xyz, p.arm).joints
+            ee = list(fk(meas, p.arm)); ee[2] -= sag
+            cmd = g.update(h, t[0], ee, ik(ee, p.arm).joints)
+            t[0] += DT
+            return cmd
+        step(MODE_MOVE)
+        z0 = g.target[2]
+        for _ in range(5):                          # 그리퍼 전환마다 HOLD -> MOVE
+            for _ in range(3): step(MODE_HOLD)
+            for _ in range(3): step(MODE_MOVE)
+        self.assertAlmostEqual(g.target[2], z0, places=4)
+        for _ in range(3): step(MODE_IDLE)
+        step(MODE_MOVE)
+        self.assertAlmostEqual(g.target[2], z0 - 0.03, places=4)
+
 
 class GripperTest(unittest.TestCase):
     def test_gripper_follows_message_in_any_mode(self):

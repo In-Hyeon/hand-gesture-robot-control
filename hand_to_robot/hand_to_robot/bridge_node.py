@@ -20,8 +20,11 @@ from hand_teleop.safety_ros import SafetyROS
 
 
 INPUT_TIMEOUT = 0.2
-STOP_VELOCITY = 0.01
-STOP_SETTLE_NS = 50_000_000
+# 정지 확인(정지 해제 조건): 관절이 기준 자세에서 STOP_BAND 안 + 속도 STOP_VELOCITY 미만으로 STOP_SETTLE_NS 동안.
+# XL430 엔코더 1눈금 0.0015 rad, 속도 1눈금 0.024 rad/s 라 샘플마다 비교하면 1눈금 떨림(I 게인 유지 동작)도 '움직임'이 된다.
+STOP_BAND = 0.005          # [rad] 약 3눈금
+STOP_VELOCITY = 0.05       # [rad/s] 약 2눈금
+STOP_SETTLE_NS = 100_000_000
 FUTURE_SKEW_NS = 50_000_000
 
 
@@ -69,6 +72,7 @@ class BridgeNode(Node):
         self.motion_floor = self.last_move_stamp = 0
         self.feedback = None
         self.hold_stamp = self.stationary_since = 0
+        self.settle_anchor = None   # (stamp, positions): 정지 확인 창의 기준 자세
 
         self.pub = self.create_publisher(JointTrajectory, arm_topic, 1)
         self.create_subscription(RobotCmd, input_topic, self.on_cmd, 1)
@@ -107,6 +111,7 @@ class BridgeNode(Node):
             self.pending_move = self.feedback = None
             self.move_frames.clear()
             self.hold_stamp = self.stationary_since = 0
+            self.settle_anchor = None
             self.gate.reset_feedback_clock()
             self.last_ros_time = ros_now
         self.last_ros_time = max(self.last_ros_time, ros_now)
@@ -292,21 +297,21 @@ class BridgeNode(Node):
         self.feedback = stamp, positions
         if previous is None or (stamp - previous[0]) * 1e-9 > self.gate.config.feedback_timeout:
             self.stationary_since = 0
+            self.settle_anchor = None
         else:
-            elapsed = (stamp - previous[0]) * 1e-9
-            settled = elapsed > 0 and all(
-                abs(math.remainder(angle - last, math.tau)
-                    if self.gate.config.joints[name].lower is None else angle - last)
-                < STOP_VELOCITY * elapsed
-                for name, angle, last in zip(self.names, positions, previous[1]))
-            if message.velocity:
-                velocity = dict(zip(message.name, message.velocity))
-                settled = settled and all(abs(velocity.get(name, math.inf)) < STOP_VELOCITY
-                                          for name in self.names)
-            if settled and previous[0] > self.hold_stamp:
-                self.stationary_since = self.stationary_since or previous[0]
-            else:
-                self.stationary_since = 0
+            slow = not message.velocity or all(
+                abs(dict(zip(message.name, message.velocity)).get(name, math.inf)) < STOP_VELOCITY
+                for name in self.names)
+            anchor = self.settle_anchor
+            in_band = anchor is not None and stamp > anchor[0] and all(
+                abs(math.remainder(angle - ref, math.tau)
+                    if self.gate.config.joints[name].lower is None else angle - ref) < STOP_BAND
+                for name, angle, ref in zip(self.names, positions, anchor[1]))
+            if not (slow and in_band) or anchor[0] <= self.hold_stamp:
+                # 움직였거나 정지 명령 전 기준이면 지금 자세에서 창을 새로 연다
+                self.settle_anchor = (stamp, positions) if slow else None
+            anchor = self.settle_anchor
+            self.stationary_since = anchor[0] if anchor and anchor[0] > self.hold_stamp else 0
         if self.gate.state is State.STOPPED and not self.gate.halt_sent:
             self.gate.stop(self.gate.fault.reason)
             self.safety.publish_status()

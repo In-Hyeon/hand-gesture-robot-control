@@ -20,6 +20,7 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>open_manipulator_bringup</exec_depend>  <!-- omx_ai_bringup.launch.py: ROBOTIS 컨트롤러 설정·xacro -->
 
   <export>
     <build_type>ament_python</build_type>

@@ -32,8 +32,9 @@ class CommandNode(Node):
         gp = GenParams()
         d('ws_min', list(gp.ws_min))
         d('ws_max', list(gp.ws_max))
-        d('max_speed', 0.10)
+        d('max_speed', 0.15)
         d('max_joint_speed', 1.0)
+        d('max_joint_lead', 0.5)
         d('timeout_s', 0.2)
         d('home_xyz', list(gp.home_xyz))
         d('gripper_lock_s', 0.6)
@@ -62,7 +63,7 @@ class CommandNode(Node):
             rotation=tuple(g('rotation')), mirror_x=g('mirror_x'),
             gain_xy=g('gain_xy'), gain_z=g('gain_z'),
             ws_min=tuple(g('ws_min')), ws_max=tuple(g('ws_max')),
-            max_speed=g('max_speed'), max_joint_speed=g('max_joint_speed'),
+            max_speed=g('max_speed'), max_joint_speed=g('max_joint_speed'), max_joint_lead=g('max_joint_lead'),
             timeout_s=g('timeout_s'), home_xyz=tuple(g('home_xyz')),
             gripper_lock_s=g('gripper_lock_s'), require_joint_state=g('require_joint_state'),
             edge_band=g('edge_band'), edge_speed=g('edge_speed'), frame_h=g('frame_h'),

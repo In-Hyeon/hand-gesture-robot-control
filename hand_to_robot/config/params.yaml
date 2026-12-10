@@ -12,13 +12,14 @@ command_node:
     gain_z: 0.4
     ws_min: [0.10, -0.10, 0.02]    # [m] 소프트 작업 공간. 수직 하향 기준 영역 전체 도달 가능 (하드 제한은 안전 노드 담당)
     ws_max: [0.20, 0.10, 0.12]
-    max_speed: 0.10                # [m/s]
+    max_speed: 0.15                # [m/s] 실물 12/10: 0.10 -> 0.15 (손 인식 한계 약 14cm/s 와 gain_xy 0.5 로 보면 상한)
     max_joint_speed: 1.0           # [rad/s]
+    max_joint_lead: 0.5            # [rad] 관절 명령이 측정 자세보다 앞설 수 있는 폭. 팔이 늦으면 명령이 기다린다 (브리지 속도 정지 0.72 방지). 0.3 은 실물에서 가다 서다(12/10)
     timeout_s: 0.2                 # 팀 규칙: 0.2초 동안 /hand/state 가 없으면 인식부 고장
     home_xyz: [0.16, 0.0, 0.10]
     gripper_lock_s: 0.6            # 시뮬레이션에서 답답하면 이 값만 줄인다
     edge_band: 0.10                # 가장자리 이동(조이스틱식): 화면 절반(활성화한 쪽) 가장자리·가운데 경계선 이 폭 안이면 그 방향으로 계속 이동
-    edge_speed: 0.10               # [m/s] 띠 끝에서의 속도 (깊이에 비례, max_speed 와 같음). 0 이면 끔
+    edge_speed: 0.15               # [m/s] 띠 끝에서의 속도 (깊이에 비례, max_speed 와 같음). 0 이면 끔
     require_joint_state: true      # launch 의 robot 인자가 덮어씀
     arm:
       base_x: -0.01125             # joint1 축의 x (URDF)
