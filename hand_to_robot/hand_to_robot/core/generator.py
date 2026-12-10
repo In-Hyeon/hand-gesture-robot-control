@@ -41,8 +41,9 @@ class GenParams:
     # 그리퍼 수직 하향 + omx_f URDF 모델 기준으로 영역 전체(24x24x24 격자)가 도달 가능한 값
     ws_min: Tuple[float, float, float] = (0.10, -0.10, 0.02)   # [m] 소프트 작업 공간 (하드 제한은 안전 노드)
     ws_max: Tuple[float, float, float] = (0.20, 0.10, 0.12)
-    max_speed: float = 0.10       # [m/s] 말단 최대 속도
+    max_speed: float = 0.15       # [m/s] 말단 최대 속도
     max_joint_speed: float = 1.0  # [rad/s]
+    max_joint_lead: float = 0.5   # [rad] 관절 명령이 측정 자세보다 앞설 수 있는 최대 폭 (팔이 늦으면 명령이 기다림, 브리지 속도 검사 0.72 rad 아래)
     timeout_s: float = 0.2        # 팀 규칙: 0.2초 동안 메시지가 없으면 인식부 고장
     home_xyz: Tuple[float, float, float] = (0.16, 0.0, 0.10)
     gripper_lock_s: float = 0.6   # 그리퍼가 물리적으로 움직이는 시간. 답답하면 줄인다
@@ -52,7 +53,7 @@ class GenParams:
     # 가장자리 띠(바깥 화면 끝·가운데 경계선·위·아래) 안에 들어가면 들어간 깊이에 비례해 기준점을 그 방향으로
     # 계속 민다(최고 edge_speed). 공간 끝에 닿아 더 갈 곳이 없을 때 계속 움직이게 한다.
     edge_band: float = 0.10       # 띠 폭 [영상 너비 비율]
-    edge_speed: float = 0.10      # [m/s] 띠 끝에서의 속도(= max_speed, 그 이상은 max_speed 에 막힘). 0 이면 끔
+    edge_speed: float = 0.15      # [m/s] 띠 끝에서의 속도(= max_speed, 그 이상은 max_speed 에 막힘). 0 이면 끔
     frame_h: float = 0.75         # 영상 높이 / 너비 (x, y 모두 너비로 정규화, 640x480)
 
 
@@ -99,6 +100,7 @@ class CommandGenerator:
         self.state = 'WAIT_JOINT_STATE'
         self.clamped = False
         self.half = (0.0, 1.0)    # 조작 손이 쓰는 화면 절반 (영상 x 범위, 활성화 때 정함)
+        self.synced = False       # 목표를 실제 자세에 맞춘 뒤 IDLE/TIMEOUT 전까지 유지 (HOLD 뒤엔 다시 맞추지 않음)
 
     # ------------------------------------------------------------------
     def update(self, hand: Optional[HandInput], now: float,
@@ -119,6 +121,7 @@ class CommandGenerator:
         # 통신 감시: 메시지가 끊기면 인식부 고장. 복구돼도 MOVE 진입 때 기준점을 새로 잡는다.
         if hand is None or (now - hand.rx_time) > p.timeout_s:
             self.engaged = False
+            self.synced = False
             self.cur_mode = None
             return self._out(True, 'TIMEOUT')
 
@@ -132,11 +135,15 @@ class CommandGenerator:
         if hand.mode not in (MODE_MOVE, MODE_HEIGHT) or not hand.detected:
             self.engaged = False
             self.cur_mode = None
+            if hand.mode == MODE_IDLE:
+                self.synced = False
             return self._out(True, 'IDLE' if hand.mode == MODE_IDLE else 'HOLD')
 
         fresh = not self.engaged
-        if fresh and ee_xyz is not None:
-            self._init_pose(ee_xyz, joints_meas)      # 조작 시작 시 실제 자세로 재동기화
+        if fresh and ee_xyz is not None and not self.synced:
+            # 활성화 때만 실제 자세로 재동기화. HOLD(그리퍼 전환 등) 뒤에도 맞추면 실물 팔 처짐만큼 목표가 매번 내려간다
+            self._init_pose(ee_xyz, joints_meas)
+            self.synced = True
         if fresh:
             self.half = (0.0, 0.5) if hand.x < 0.5 else (0.5, 1.0)  # 활성화한 쪽 절반이 조작 공간
         if fresh or hand.mode != self.cur_mode or self.relatch:
@@ -164,6 +171,8 @@ class CommandGenerator:
         self.target = res.reached
         self.clamped = res.clamped
         self.joints = _move_towards(self.joints, res.joints, p.max_joint_speed * dt)
+        if joints_meas is not None and p.max_joint_lead > 0:
+            self.joints = _move_towards(joints_meas, self.joints, p.max_joint_lead)
         return self._out(False, 'TRACKING')
 
     # ------------------------------------------------------------------
