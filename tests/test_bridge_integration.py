@@ -303,6 +303,29 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.wait_for(self.bridge.halt_confirmed, self.feed)
         self.assertTrue(self.call(self.reset))
 
+    def test_reset_tolerates_encoder_tick_jitter_but_not_motion(self):
+        # 실물 XL430: I 게인으로 정지 중 1눈금(0.0015 rad, 속도 0.024 rad/s) 떨림이 있어도 정지 해제 가능, 실제로 움직이면 불가
+        self.activate_and_move()
+        self.assertTrue(self.call(self.stop))
+        base = list(self.positions)
+        tick = [0]
+
+        def feed_with(step, velocity):
+            tick[0] += 1
+            self.positions = [base[0] + step(tick[0]), base[1]]
+            stamp = self.stamp()
+            self.joint_pub.publish(JointState(header=Header(stamp=stamp), name=NAMES, position=self.positions,
+                                              velocity=[velocity if tick[0] % 2 else -velocity, 0.0]))
+            self.feed(joints=False)
+
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:     # 계속 움직임 (프레임마다 0.002 rad): 정지 확인 안 됨
+            feed_with(lambda k: 0.002 * k, 0.1)
+            self.assertFalse(self.bridge.halt_confirmed())
+        base = list(self.positions)
+        self.wait_for(self.bridge.halt_confirmed, lambda: feed_with(lambda k: 0.0015 * (k % 2), 0.024))
+        self.assertTrue(self.call(self.reset))
+
     def test_valid_raw_hold_cannot_clear_invalid_hand_coordinates(self):
         self.activate_and_move()
 
