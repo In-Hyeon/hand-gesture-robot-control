@@ -27,6 +27,9 @@ hand_teleop/             인식부 Python 코드
   clutch.py                재개 보호: 손 소실·튐 뒤에는 활성화 전까지 조작 모드를 내지 않음, 짧은 끊김 유예
   ros_node.py              인식 노드: 웹캠 → tracker → 필터 → /hand/state 발행
   preview_ui.py            미리보기 창 화면 구성 (카메라 1.5배 + 상태 패널: mode, 그리퍼·pinch, 명령 손 제스처, 손 속도)
+  control_app.py           통합 조작 창: 로봇 연결(또는 Gazebo) → 준비 자세 → 제어 켜기 + 카메라·상태·팔 자세·STOP/RESET/START (./run_control.sh)
+  control_settings.py      조작 창 설정(웹캠, 속도·배율, 모터 게인): 기본값은 params.yaml·launch, 저장은 data/control_settings.json
+  arm_view.py, icons.py    조작 창의 팔 자세 그림(/joint_states), 아이콘
   gesture/                 제스처 판별 (양손 방식: 명령 손 제스처 → mode·활성화·정지, 조작 손 pinch → gripper)
 tests/                     제스처 판별 테스트 (ROS·웹캠 불필요, python -m pytest -q tests)
 tools/
@@ -118,6 +121,10 @@ bash tools/setup_ros_jazzy.sh
 source /opt/ros/jazzy/setup.bash
 colcon build --packages-select hand_teleop_msgs
 source install/setup.bash
+
+# 통합 조작 창 (실물·Gazebo 모두, 노드·bringup을 창에서 켜고 끔. 영상은 저장하지 않음)
+.venv-ros/bin/pip install customtkinter==6.0.0   # 처음 한 번
+./run_control.sh                  # 카메라: 창의 설정에서 고르거나 ./run_control.sh -p cam:=4
 
 # 3. 인식 노드 실행 (Ctrl+C로 종료하면 평균 FPS 출력)
 .venv-ros/bin/python -m hand_teleop.ros_node
