@@ -15,7 +15,7 @@ WINDOW = "hand_state_node"
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 BG, CARD, FG, DIM = (30, 30, 30), (48, 48, 48), (235, 235, 235), (150, 150, 150)
-GREEN, CYAN, ORANGE, RED, BLUE = (90, 200, 90), (220, 200, 60), (0, 165, 255), (70, 70, 235), (255, 150, 40)
+GREEN, CYAN, ORANGE, RED, BLUE = (147, 230, 0), (220, 200, 60), (0, 165, 255), (70, 70, 235), (255, 150, 40)
 MODE_COLOR = {"MOVE": GREEN, "HEIGHT": CYAN, "HOLD": ORANGE, "IDLE": RED}
 
 _fps = {"t": None, "v": 0.0}
@@ -131,6 +131,11 @@ def show(img):
         cv2.resizeWindow(WINDOW, img.shape[1], img.shape[0])
         _window["made"] = True
     cv2.imshow(WINDOW, img)
+
+
+def key() -> int:
+    """눌린 키(없으면 255). 통합 UI(control_app)는 show·key를 바꿔 끼워 Tk 창에 그린다."""
+    return cv2.waitKey(1) & 0xFF
 
 
 if __name__ == "__main__":  # 자체 점검: 화면 구성만 그려서 파일로 저장 (python -m hand_teleop.preview_ui out.png)

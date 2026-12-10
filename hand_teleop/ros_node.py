@@ -73,6 +73,8 @@ from hand_teleop.gesture.team_bridge import GestureConfig, TwoHandGestures
 from hand_teleop.tracker import HandTracker
 from mediapipe.tasks.python.vision import HandLandmarksConnections
 
+GUIDE_ALPHA = 0.45  # 미리보기 안내 선(가운데 선·가장자리 띠) 불투명도
+
 HAND_LINES = [(c.start, c.end) for c in HandLandmarksConnections.HAND_CONNECTIONS]  # 미리보기 손 뼈대
 
 MODES = {"idle": HandState.MODE_IDLE, "move": HandState.MODE_MOVE,
@@ -80,8 +82,8 @@ MODES = {"idle": HandState.MODE_IDLE, "move": HandState.MODE_MOVE,
 
 
 class HandStateNode(Node):
-    def __init__(self):
-        super().__init__("hand_state_node")
+    def __init__(self, **kwargs):  # kwargs: 통합 조작 창이 카메라를 바꿔 다시 만들 때 parameter_overrides
+        super().__init__("hand_state_node", **kwargs)
         p = self.declare_parameter
         self.cam = p("cam", 0).value
         self.width = p("width", 640).value
@@ -250,7 +252,7 @@ class HandStateNode(Node):
             self.read_fail += 1
             self.hand_last = None
             if self.preview:
-                key = cv2.waitKey(1) & 0xFF
+                key = preview_ui.key()
                 if key in (ord(" "), ord("x")):
                     self.on_preview_key(key)
             self.get_logger().warn("camera read failed", throttle_duration_sec=2.0)
@@ -446,7 +448,9 @@ class HandStateNode(Node):
                 cv2.circle(frame, (int(hand.x * w), int(hand.y * w)), 12, gray, 2)
         # 조작 공간: 화면을 좌우 절반으로 나눈다(가운데 흰 선). 조작 중이면 조작 손 쪽 절반의 가장자리 이동 띠를
         # 노란 선으로 표시(선 바깥에 손을 두면 로봇이 그 방향으로 천천히 계속 움직인다, command_node edge_speed)
-        cv2.line(frame, (w // 2, 0), (w // 2, h), (255, 255, 255), 2)
+        # 안내 선은 복사본에 그려 반투명으로 섞는다(손·랜드마크를 가리지 않게)
+        guide = frame.copy()
+        cv2.line(guide, (w // 2, 0), (w // 2, h), (255, 255, 255), 2)
         if not armed:
             self.ctrl_half = None
         elif self.ctrl_half is None and hand is not None:
@@ -455,9 +459,10 @@ class HandStateNode(Node):
             lo, hi = self.ctrl_half
             b, yel = self.edge_band, (0, 220, 255)
             for xv in (lo + b, hi - b):
-                cv2.line(frame, (int(xv * w), 0), (int(xv * w), h), yel, 1, cv2.LINE_AA)
+                cv2.line(guide, (int(xv * w), 0), (int(xv * w), h), yel, 2, cv2.LINE_AA)
             for yv in (b, h / w - b):
-                cv2.line(frame, (int(lo * w), int(yv * w)), (int(hi * w), int(yv * w)), yel, 1, cv2.LINE_AA)
+                cv2.line(guide, (int(lo * w), int(yv * w)), (int(hi * w), int(yv * w)), yel, 2, cv2.LINE_AA)
+        cv2.addWeighted(guide, GUIDE_ALPHA, frame, 1 - GUIDE_ALPHA, 0, frame)
         frame = cv2.flip(frame, 1)
         mode = {v: k.upper() for k, v in MODES.items()}[msg.mode]
         lock = {HandState.HANDEDNESS_LEFT: "LEFT", HandState.HANDEDNESS_RIGHT: "RIGHT"}.get(self.guard.side, "-")
@@ -498,7 +503,7 @@ class HandStateNode(Node):
                 note = f"show both hands: {self.other_until - now:.1f}s"
         view["note"] = note
         preview_ui.show(preview_ui.compose(frame, view))
-        self.on_preview_key(cv2.waitKey(1) & 0xFF)
+        self.on_preview_key(preview_ui.key())
 
     def on_preview_key(self, key):
         pending = self.preview_stop_future
