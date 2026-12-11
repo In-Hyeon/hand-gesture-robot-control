@@ -12,7 +12,9 @@ ros_node.HandStateNode.step()과 같은 순서로 부른다: tracker → 튐 판
 q/Esc = 종료.
 카메라 영상은 저장하지 않는다(데이터 규칙: 원본 영상 대신 기록만). 남는 것은 --log CSV뿐.
 명령 손 샤카 0.5초 = 활성화(두 손이 보일 때 샤카가 아닌 손이 조작 손) / 정지, V자 = 높이,
-엄지·검지 모으기(pinch) = 그리퍼 CLOSE, 벌리기 = OPEN (--gripper fist_palm이면 주먹 = CLOSE, 손바닥 = OPEN).
+조작 손 엄지·검지 모으기(pinch) = 그리퍼 CLOSE, 벌리기 = OPEN (12/8 팀 합의, 명령 손 pinch는 무시).
+--gripper fist_palm이면 명령 손 주먹 = CLOSE, 손바닥 = OPEN.
+조작 손이 화면 가장자리에 머물면 로봇이 그쪽으로 계속 움직인다(#27). 손을 뺄 때는 빠르게.
 화면은 거울 반전(내 오른손이 화면 오른쪽). 빨강 = 조작 손, 파랑 = 명령 손, 회색 = 해제 중인 손.
 """
 import argparse
@@ -29,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from hand_teleop.camera import actual_settings, open_camera  # noqa: E402
 from hand_teleop.clutch import HOLD, IDLE, OPERATE, ResumeGuard  # noqa: E402
 from hand_teleop.gesture.team_bridge import (  # noqa: E402
-    GRIPPER_CLOSE, MODE_HEIGHT, MODE_HOLD, MODE_IDLE, MODE_MOVE, GestureConfig, TwoHandGestures)
+    GRIPPER_CLOSE, MODE_HEIGHT, MODE_HOLD, MODE_IDLE, MODE_MOVE, GestureConfig, TwoHandGestures, pinch_ratio)
 from hand_teleop.gesture.perf import TARGET_FPS, perf_stats  # noqa: E402
 from hand_teleop.gesture.trials import TrialRunner, build_plan  # noqa: E402
 from hand_teleop.tracker import HandTracker  # noqa: E402
@@ -68,14 +70,14 @@ GUIDE = [  # (지시, 기대 결과, 지금 맞는가(st, fr), 연속 유지 초
      lambda st, fr: fr["mode"] == "HEIGHT" and fr["cmd"] == "peace", 1.5),
     ("V자를 내리기 (오른손은 그대로)", "HEIGHT → MOVE (다시 켜지 않고)",
      lambda st, fr: _seq(st["seg_modes"], "HEIGHT", "MOVE") and fr["mode"] == "MOVE" and fr["cmd"] != "peace", 1.5),
-    ("왼손 엄지·검지 끝을 붙여 유지 (pinch)", "OPEN → CLOSE, 그다음 MOVE",
+    ("오른손 엄지·검지 끝을 붙여 유지 (pinch, 왼손은 내린 채)", "OPEN → CLOSE, 그다음 MOVE",
      lambda st, fr: st["seg_grip0"] == 0 and fr["grip"] == 1 and fr["mode"] == "MOVE", 1.0),
-    ("왼손 엄지·검지를 벌려 유지", "CLOSE → OPEN, 그다음 MOVE",
+    ("오른손 엄지·검지를 벌려 유지", "CLOSE → OPEN, 그다음 MOVE (떼고 0.4초 뒤)",
      lambda st, fr: st["seg_grip0"] == 1 and fr["grip"] == 0 and fr["mode"] == "MOVE", 1.0),
-    ("오른손 모양 바꾸기: 주먹 → pinch → 손바닥 (왼손은 내린 채)", "변화 없음 (MOVE, gripper 그대로)",
-     lambda st, fr: ({"fist", "palm"} <= st["seg_ctrl"] and st["seg_grips"] == {st["seg_grip0"]}
+    ("왼손 올려 엄지·검지 붙이기 (오른손은 벌린 채 그대로)", "변화 없음 (MOVE, gripper 그대로)",
+     lambda st, fr: (st["seg_cmd_pinch"] < PINCH_CLOSE and st["seg_grips"] == {st["seg_grip0"]}
                      and fr["armed"] and fr["mode"] == "MOVE"), 1.0),
-    ("오른손을 화면 밖으로 빼기 (왼손도 내린 채)", "IDLE (손 놓침으로 해제)",
+    ("오른손을 빠르게 화면 밖으로 빼기 (왼손도 내린 채)", "IDLE (손 놓침으로 해제)",
      lambda st, fr: st["lost"] > 0 and not fr["armed"] and fr["nh"] == 0, 1.0),
     ("두 손 올리고 왼손 샤카 유지 → 다시 켜기", "켜짐",
      lambda st, fr: st["activated"] > 0 and fr["armed"], 1.0),
@@ -113,8 +115,12 @@ FAIL_IF = {
 }
 
 
-# --gripper fist_palm일 때 그리퍼 단계 문구 (GUIDE 7·8번)
+# --gripper fist_palm일 때 GUIDE 7·8·9번 (그리퍼가 명령 손 주먹·손바닥, 조작 손 모양은 무시)
 FIST_PALM_SAY = {6: "왼손 주먹 유지", 7: "왼손 손바닥(다섯 손가락 쫙) 유지"}
+FIST_PALM_STEP9 = ("오른손 모양 바꾸기: 주먹 → pinch → 손바닥 (왼손은 내린 채)", "변화 없음 (MOVE, gripper 그대로)",
+                   lambda st, fr: ({"fist", "palm"} <= st["seg_ctrl"] and st["seg_grips"] == {st["seg_grip0"]}
+                                   and fr["armed"] and fr["mode"] == "MOVE"), 1.0)
+PINCH_CLOSE = GestureConfig().pinch_close  # 9단계: 명령 손 pinch가 이 값 아래로 내려간 적이 있어야 통과
 
 _FONTS = {}  # 크기별 글꼴 (매 프레임 파일을 다시 읽지 않게)
 
@@ -343,6 +349,7 @@ def main():
     if a.gripper == "fist_palm":
         for i, say in FIST_PALM_SAY.items():
             GUIDE[i] = (say, *GUIDE[i][1:])
+        GUIDE[8] = FIST_PALM_STEP9
 
     cap = open_camera(a.cam, a.width, a.height, 30)
     if sys.platform == "win32":  # DirectShow는 해상도·FPS 뒤에 MJPG를 요청해야 적용된다(USB 2.0 웹캠 30 FPS용)
@@ -388,7 +395,8 @@ def main():
         print(f"trials: {tp} ({len(runner.plan)}회)")
 
     def new_seg(st_):  # 조작 중 다시 켜지면 그 뒤만 본다 (해제 → 다시 켬으로 통과하지 않게)
-        st_.update(seg_modes=[], seg_grips=set(), seg_grip0=pv.gestures.gripper, seg_ctrl=set(), seg_overlap=0)
+        st_.update(seg_modes=[], seg_grips=set(), seg_grip0=pv.gestures.gripper, seg_ctrl=set(), seg_overlap=0,
+                   seg_cmd_pinch=math.inf)
 
     def start_step():
         st_ = {"armed_any": pv.guard.armed, "activated": 0, "lost": 0, "overlap_ok": 0, "stopped": 0}
@@ -430,6 +438,8 @@ def main():
                 st["seg_grips"].add(r.gripper)
                 if pv.guard.armed and pv.hand is not None:
                     st["seg_ctrl"].add(pv.gestures.classify(pv.hand)[0])
+                if pv.guard.armed and r.command is not None:  # 9단계: 명령 손 pinch가 그리퍼를 안 바꾸는지
+                    st["seg_cmd_pinch"] = min(st["seg_cmd_pinch"], pinch_ratio(r.command.landmarks, pv.gestures.aspect))
                 fail = FAIL_IF.get(order[g_i] + 1)
                 if g_go and fail and fail[1](st):
                     failed = fail[0]
